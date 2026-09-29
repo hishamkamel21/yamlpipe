@@ -111,11 +111,13 @@ class CacheManager:
         default_structure = {
             "transformation_rules": {},
             "quality_gate": {},
+            "pipeline": {},
             "vars": {},
             "templates": {},
             "functions": {},
             "custom_checks": {},
         }
+        
         if not os.path.exists(hash_file_path):
             logger.info(f"Hash index file not found at '{hash_file_path}'. Initializing empty hash structure.")
             return default_structure
@@ -159,6 +161,7 @@ class CacheManager:
         from yamlpipe.core.vars_manager import VariablesManager
         from yamlpipe.parser.quality_checks_parser import QualityChecksParser
         from yamlpipe.parser.transformation_parser import TransformationParser
+        from yamlpipe.parser.pipeline_parser import PipelineParser
 
         logger.info(f"Cache check initiated for subfolder='{subfolder}', selector='{selector}'")
 
@@ -270,7 +273,7 @@ class CacheManager:
                             with open(full_file_path, "r", encoding="utf-8") as f:
                                 file_map[key_name] = yaml.safe_load(f) or {}
 
-                    if subfolder in ("transformation_rules", "quality_gate"):
+                    if subfolder in ("transformation_rules", "quality_gate", "pipeline"):
                         logger.debug("Extracting variables from folder configs...")
                         all_referenced_vars = set()
                         for k, single_cfg in file_map.items():
@@ -295,10 +298,13 @@ class CacheManager:
                     elif subfolder == "quality_gate":
                         logger.info("Executing QualityChecksParser for folder configuration...")
                         compiled_result = QualityChecksParser.parse_quality_checks(entry_config)
+                    elif subfolder == "pipeline":
+                        logger.info("Executing PipelineParser for folder configuration...")
+                        compiled_result = PipelineParser.parse(entry_config)
                     else:
                         raise ValueError(f"Folder resolution not supported for subfolder '{subfolder}'")
 
-                    if subfolder in ("transformation_rules", "quality_gate"):
+                    if subfolder in ("transformation_rules", "quality_gate", "pipeline"):
                         compiled_result["ContainVarsFrom"] = sorted(list(all_referenced_vars))
 
                 else:
@@ -307,7 +313,7 @@ class CacheManager:
                     with open(raw_target_path, "r", encoding="utf-8") as f:
                         raw_config = yaml.safe_load(f) or {}
 
-                    if subfolder in ("transformation_rules", "quality_gate"):
+                    if subfolder in ("transformation_rules", "quality_gate", "pipeline"):
                         logger.debug(f"Resolving variables for single file '{selector}'...")
                         raw_config, referenced_vars_set = VariablesManager.extract_vars_and_parse(raw_config, project_root)
                         raw_config["ContainVarsFrom"] = sorted(list(referenced_vars_set))
@@ -320,6 +326,9 @@ class CacheManager:
                     elif subfolder == "quality_gate":
                         logger.info("Executing QualityChecksParser for single file...")
                         compiled_result = QualityChecksParser.parse_quality_checks(raw_config)
+                    elif subfolder == "pipeline":
+                        logger.info("Executing PipelineParser for single file...")
+                        compiled_result = PipelineParser.parse(raw_config)
                     else:
                         raise ValueError(f"Unsupported subfolder: '{subfolder}'")
 
@@ -380,10 +389,8 @@ class CacheManager:
     def _resolve_yaml_target(project_root: str, subfolder: str, selector: str) -> str:
         clean_selector = selector.rsplit(".", 1)[0] if selector.endswith((".yaml", ".yml")) else selector
 
-        if subfolder == "vars":
-            target_base = os.path.join(project_root, "vars")
-        elif subfolder == "templates":
-            target_base = os.path.join(project_root, "templates")  # Root-level ONLY
+        if subfolder in ("vars", "templates", "pipeline"):
+            target_base = os.path.join(project_root, subfolder)  # Root-level targets
         else:
             target_base = os.path.join(project_root, "yaml_configs", subfolder)
 

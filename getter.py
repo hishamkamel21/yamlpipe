@@ -35,3 +35,18 @@ class Getter:
         clean_selector = selector.rsplit(".", 1)[0] if selector.endswith((".yaml", ".yml")) else selector
 
         return CacheManager.get_or_compile(project_root=project_root, subfolder="vars", selector=clean_selector)
+
+    @classmethod
+    def get_pipeline(
+        cls, selector: str, project_dir: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """Retrieves and compiles target pipeline YAML manifest from root project_root/pipeline."""
+        root = Helper.find_project_root(project_dir)
+        
+        clean_selector = selector.rsplit(".", 1)[0] if selector.endswith((".yaml", ".yml")) else selector
+
+        logger.info(f"Retrieving pipeline configuration for selector '{selector}'")
+
+        return CacheManager.get_or_compile(
+            project_root=root, subfolder="pipeline", selector=clean_selector
+        )

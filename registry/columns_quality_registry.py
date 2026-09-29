@@ -24,6 +24,8 @@ class ColumnQualityRegistry:
         dispatch = {
             "not_null": cls.not_null_check,
             "not_empty": cls.not_empty_check,
+            "not_null_and_not_empty": cls.not_null_and_not_empty_check,
+            "not_null_and_empty": cls.not_null_and_not_empty_check,
             "regex": cls.regex_check,
             "match_regex": cls.regex_check,
             "accepted_values": cls.accepted_values_check,
@@ -54,6 +56,12 @@ class ColumnQualityRegistry:
         col_expr = Helper.clean_multiline_sql(check.get("expression", column))
         return severity, when_cond, col_expr
 
+    @classmethod
+    def not_null_and_not_empty_check(cls, check: dict, column: str):
+        sql_null, severity, suffix_null = cls.not_null_check(check, column)
+        sql_empty, _, suffix_empty = cls.not_empty_check(check, column)
+        return [sql_null, sql_empty], severity, [suffix_null, suffix_empty]
+
     @staticmethod
     def not_null_check(check: dict, column: str):
         error_suffix = "NULL_ERROR"
@@ -69,7 +77,6 @@ class ColumnQualityRegistry:
 
     @staticmethod
     def not_empty_check(check: dict, column: str):
-        
         error_suffix = "EMPTY_ERROR"
         severity, when_cond, col_expr = ColumnQualityRegistry._extract_base_params(check, column)
         sql = f"""
@@ -196,17 +203,8 @@ class ColumnQualityRegistry:
         """
         return sql, severity, error_suffix
 
-    
     @staticmethod
     def is_type_check(check: dict, column: str, use_try_fn: bool = True):
-        """
-        Generates type validation SQL expression.
-
-        :param check: Check dictionary definition.
-        :param column: Column target name.
-        :param use_try_fn: Set to True to output try_to_date/try_to_timestamp/try_cast.
-                           Set to False to output standard to_date/to_timestamp/cast.
-        """
         error_suffix = "TYPE_ERROR"
         severity, when_cond, col_expr = ColumnQualityRegistry._extract_base_params(
             check, column
@@ -261,7 +259,6 @@ class ColumnQualityRegistry:
 
         return sql, severity, error_suffix
 
-    
     @staticmethod
     def not_future_date_check(check: dict, column: str):
         error_suffix = "FUTURE_DATE_ERROR"

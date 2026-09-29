@@ -1,6 +1,6 @@
 import logging
 import re
-from typing import Dict, Any, List, Set, Tuple
+from typing import Dict, Any, List, Set, Tuple, Optional
 from pyspark.sql import DataFrame
 import pyspark.sql.functions as F
 
@@ -11,50 +11,75 @@ from yamlpipe.utility.logger import get_logger
 logger = get_logger("[ TransformationManager ]")
 
 
+def apply_transformations(parsed_config: Dict[str, Any], df: DataFrame) -> DataFrame:
+    """
+    Direct functional entry point for users to run pipeline transformations.
+    
+    :param parsed_config: Dictionary containing pipeline specs and stages.
+    :param df: Input PySpark DataFrame.
+    :return: Transformed PySpark DataFrame.
+    """
+    manager = TransformationManager(parsed_config, df)
+    return manager.execute()
+
+
 class TransformationManager:
+    """Internal manager handling transformation stages and PySpark expressions."""
 
     def __init__(self, parsed_config: Dict[str, Any], df: DataFrame):
         if not isinstance(parsed_config, dict):
-            raise TypeError(f"[TransformationManager Error] Expected dict, got {type(parsed_config).__name__}")
+            raise TypeError(
+                f"[TransformationManager Error] Expected 'parsed_config' as dict, got {type(parsed_config).__name__}"
+            )
         if not isinstance(df, DataFrame):
-            raise TypeError(f"[TransformationManager Error] Expected PySpark DataFrame, got {type(df).__name__}")
+            raise TypeError(
+                f"[TransformationManager Error] Expected 'df' as PySpark DataFrame, got {type(df).__name__}"
+            )
 
         self.parsed_config = parsed_config
-        self.spark = df.sparkSession
-        self.main_alias = parsed_config.get("alias") or "c"
-        
         self.df = df
+        self.spark = df.sparkSession
         
-        self.has_main_been_aliased = False
-        self.registered_aliases = set(parsed_config.get("registered_aliases", [self.main_alias]))
+        self.main_alias: str = parsed_config.get("alias") or "c"
+        self.has_main_been_aliased: bool = False
+        
+        registered_list = parsed_config.get("registered_aliases", [self.main_alias])
+        self.registered_aliases: Set[str] = set(registered_list)
+        
         raw_table = parsed_config.get("table", "unknown_table")
-        self.table_name = re.sub(r"[^a-zA-Z0-9_]", "_", Helper.parse_table_name(raw_table))
+        self.table_name: str = re.sub(r"[^a-zA-Z0-9_]", "_", Helper.parse_table_name(raw_table))
 
-    def apply_transformations(self) -> DataFrame:
+    def execute(self) -> DataFrame:
+        """Sequential execution engine for transformations."""
         logger.info(f"Applying DataFrame transformations for table '{self.table_name}'...")
-        
-        joined_dfs: Dict[str, DataFrame] = {}
-        current_df = self.df
-        joined_dfs[self.main_alias] = current_df
 
-        stages = self.parsed_config.get("stages", [])
+        joined_dfs: Dict[str, DataFrame] = {self.main_alias: self.df}
+        current_df: DataFrame = self.df
+        stages: List[Dict[str, Any]] = self.parsed_config.get("stages", [])
 
         for stage_idx, stage in enumerate(stages, 1):
-            stage_type = stage.get("type")
-            stage_data = stage.get("data", [])
+            if not isinstance(stage, dict):
+                logger.warning(f"Skipping Stage {stage_idx}: expected dict, got {type(stage).__name__}")
+                continue
+
+            stage_type: Optional[str] = stage.get("type")
+            stage_data: List[Dict[str, Any]] = stage.get("data", [])
 
             if stage_type == "joins":
                 logger.info(f"Executing Stage {stage_idx}: JOINS...")
-                
+
                 if not self.has_main_been_aliased:
                     current_df = current_df.alias(self.main_alias)
                     self.has_main_been_aliased = True
-                
+
                 current_df, joined_dfs = self._apply_joins(current_df, stage_data, joined_dfs)
 
             elif stage_type == "rules":
                 logger.info(f"Executing Stage {stage_idx}: RULES...")
                 current_df = self._apply_rules(current_df, stage_data)
+
+            else:
+                logger.warning(f"Stage {stage_idx} has unrecognized type '{stage_type}'. Skipping.")
 
             joined_dfs[self.main_alias] = current_df
 
@@ -62,34 +87,40 @@ class TransformationManager:
         return current_df
 
     def _apply_rules(self, df: DataFrame, rules_meta: List[Dict[str, Any]]) -> DataFrame:
+        if not isinstance(rules_meta, list):
+            logger.warning(f"Expected rules data to be a list, got {type(rules_meta).__name__}")
+            return df
+
         for rule in rules_meta:
             if not isinstance(rule, dict):
                 continue
 
-            # Handle direct column expression rule
             if "column" in rule and "expression" in rule:
-                raw_col = rule["column"].strip()
+                raw_col = str(rule["column"]).strip()
                 target_col = self._strip_prefix(raw_col)
-                expr_str = self._sanitize_expression_quotes(rule["expression"].strip())
-                
+                expr_str = self._sanitize_expression_quotes(str(rule["expression"]).strip())
+
                 df = df.withColumn(target_col, F.expr(expr_str))
 
-            # Handle block 'run' rule
             elif "run" in rule:
-                run_expr = rule["run"].strip()
+                run_expr = str(rule["run"]).strip()
                 if run_expr:
                     sanitized_run_expr = self._sanitize_expression_quotes(run_expr)
-                    
+
                     raw_lines = [
-                        line.strip().rstrip(",") 
-                        for line in sanitized_run_expr.splitlines() 
+                        line.strip().rstrip(",")
+                        for line in sanitized_run_expr.splitlines()
                         if line.strip()
                     ]
-                    
+
                     if raw_lines:
                         full_expr_str = " , ".join(raw_lines)
-                        expressions = [e.strip() for e in re.split(r',\s*(?![^()]*\))', full_expr_str) if e.strip()]
-                        
+                        expressions = [
+                            e.strip() 
+                            for e in re.split(r',\s*(?![^()]*\))', full_expr_str) 
+                            if e.strip()
+                        ]
+
                         for expr in expressions:
                             match = re.search(r'^(.*?)\s+as\s+(.*)$', expr, re.IGNORECASE)
                             if match:
@@ -99,10 +130,9 @@ class TransformationManager:
                             else:
                                 df = df.selectExpr("*", expr)
 
-            # Handle explicit 'select' rule
             elif "select" in rule:
                 select_cfg = rule["select"]
-                
+
                 if isinstance(select_cfg, str):
                     sanitized_expr = self._sanitize_expression_quotes(select_cfg.strip())
                     raw_lines = [
@@ -112,7 +142,11 @@ class TransformationManager:
                     ]
                     if raw_lines:
                         full_expr_str = " , ".join(raw_lines)
-                        expr_list = [e.strip() for e in re.split(r',\s*(?![^()]*\))', full_expr_str) if e.strip()]
+                        expr_list = [
+                            e.strip() 
+                            for e in re.split(r',\s*(?![^()]*\))', full_expr_str) 
+                            if e.strip()
+                        ]
                         df = df.selectExpr(*expr_list)
 
                 elif isinstance(select_cfg, list):
@@ -122,13 +156,27 @@ class TransformationManager:
         return df
 
     def _apply_joins(
-        self, main_df: DataFrame, joins_config: List[Dict[str, Any]], joined_dfs: Dict[str, DataFrame]
+        self, 
+        main_df: DataFrame, 
+        joins_config: List[Dict[str, Any]], 
+        joined_dfs: Dict[str, DataFrame]
     ) -> Tuple[DataFrame, Dict[str, DataFrame]]:
+        if not isinstance(joins_config, list):
+            logger.warning(f"Expected joins data to be a list, got {type(joins_config).__name__}")
+            return main_df, joined_dfs
+
         for join_item in joins_config:
+            if not isinstance(join_item, dict):
+                continue
+
             table = join_item.get("table")
             alias = join_item.get("alias")
             how = join_item.get("how", "inner")
             on_clause = join_item.get("on_clause")
+
+            if not table or not alias or not on_clause:
+                logger.warning(f"Skipping invalid join config item: {join_item}")
+                continue
 
             logger.info(f"Joining table '{table}' as '{alias}' using {how} join...")
             right_df = self.spark.table(table).alias(alias)

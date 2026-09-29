@@ -24,45 +24,70 @@ class QualityManager:
             logger.error("[QualityManager Init Error] 'df' must be a valid PySpark DataFrame.")
             raise TypeError(f"[QualityManager Init Error] 'df' must be a valid PySpark DataFrame, got '{type(df).__name__}'.")
 
-        self.parsed_config = parsed_config
-        self.df = df
+        self._parsed_config = parsed_config
+        self._df = df
 
         raw_table_identifier = (
             parsed_config.get("table") 
             or parsed_config.get("table_name") 
             or "unknown_table"
         )
-        self.table_name = Helper.parse_table_name(raw_table_identifier)
-        logger.info(f"Initialized QualityManager for table: '{self.table_name}'")
+        self._table_name = Helper.parse_table_name(raw_table_identifier)
+        logger.info(f"Initialized QualityManager for table: '{self._table_name}'")
 
-        self.schema_checks = parsed_config.get("schema_checks", [])
-        self.columns_checks = parsed_config.get("columns_checks", {"error_expr": [], "warn_expr": []})
-        self.registered_error_suffixes = parsed_config.get("registered_error_suffixes", [])
-        self.table_checks = parsed_config.get("table_checks", {
+        self._schema_checks = parsed_config.get("schema_checks", [])
+        self._columns_checks = parsed_config.get("columns_checks", {"error_expr": [], "warn_expr": []})
+        self._registered_error_suffixes = parsed_config.get("registered_error_suffixes", [])
+        self._table_checks = parsed_config.get("table_checks", {
             "need_join_checks": [],
             "checks": [],
             "temp_views_to_create": []
         })
 
-        self.check_summary = {
-            "schema_checks_exist": bool(self.schema_checks),
+        self._check_summary = {
+            "schema_checks_exist": bool(self._schema_checks),
             "columns_checks_exist": bool(
-                self.columns_checks.get("error_expr") or self.columns_checks.get("warn_expr")
+                self._columns_checks.get("error_expr") or self._columns_checks.get("warn_expr")
             ),
             "table_checks_exist": bool(
-                self.table_checks.get("checks") or self.table_checks.get("need_join_checks")
+                self._table_checks.get("checks") or self._table_checks.get("need_join_checks")
             ),
         }
 
-        logger.debug(f"Check execution summary for '{self.table_name}': {self.check_summary}")
+        logger.debug(f"Check execution summary for '{self._table_name}': {self._check_summary}")
 
-        self.flags = []
-        self.final_df = None
+        self._flags = []
+        self._final_df = None
 
     # =========================================================================
-    # Orchestrator
+    # Entry Point (Static Method)
     # =========================================================================
+    @staticmethod
     def apply_checks(
+        parsed_config: Dict[str, Any],
+        df: DataFrame,
+        batch_id: Any = None,
+        action: str = "split",
+        show_monitor_metrics: bool = False,
+        persist_df: bool = True,
+        storage_level: StorageLevel = StorageLevel.MEMORY_AND_DISK
+    ) -> Union[Tuple[Any, ...], DataFrame]:
+        """
+        Static entry point to apply quality checks on a PySpark DataFrame using parsed configuration.
+        """
+        qm = QualityManager(parsed_config=parsed_config, df=df)
+        return qm._run_checks_pipeline(
+            batch_id=batch_id,
+            action=action,
+            show_monitor_metrics=show_monitor_metrics,
+            persist_df=persist_df,
+            storage_level=storage_level
+        )
+
+    # =========================================================================
+    # Internal Pipeline Execution
+    # =========================================================================
+    def _run_checks_pipeline(
         self,
         batch_id: Any = None,
         action: str = "split",
@@ -70,14 +95,14 @@ class QualityManager:
         persist_df: bool = True,
         storage_level: StorageLevel = StorageLevel.MEMORY_AND_DISK
     ) -> Union[Tuple[Any, ...], DataFrame]:
-        logger.info(f"Applying quality checks on table '{self.table_name}' (batch_id: {batch_id}, action: {action})")
+        logger.info(f"Applying quality checks on table '{self._table_name}' (batch_id: {batch_id}, action: {action})")
         
-        current_df = self.df
+        current_df = self._df
         current_df = self._apply_schema_checks(current_df)
         current_df = self._apply_column_checks(current_df)
         current_df = self._apply_table_checks(current_df)
 
-        self.final_df = current_df
+        self._final_df = current_df
 
         self._handle_persistence(persist_df, storage_level)
         data_outputs = self._route_data_outputs(action)
@@ -90,25 +115,25 @@ class QualityManager:
         return data_outputs[0] if len(data_outputs) == 1 else data_outputs
 
     # =========================================================================
-    # Step 1: Schema Checks
+    # Private Step 1: Schema Checks
     # =========================================================================
     def _apply_schema_checks(self, df: DataFrame) -> DataFrame:
-        if not self.schema_checks:
+        if not self._schema_checks:
             return df
 
         logger.info("Executing Schema-Level Quality Checks...")
         try:
-            return SchemaQualityRegistry.apply_schema_checks(df, self.schema_checks)
+            return SchemaQualityRegistry.apply_schema_checks(df, self._schema_checks)
         except Exception as e:
-            logger.error(f"Schema Quality evaluation failed for '{self.table_name}': {str(e)}", exc_info=True)
+            logger.error(f"Schema Quality evaluation failed for '{self._table_name}': {str(e)}", exc_info=True)
             raise RuntimeError(f"Schema Quality evaluation failed: {str(e)}") from e
 
     # =========================================================================
-    # Step 2: Column Checks
+    # Private Step 2: Column Checks
     # =========================================================================
     def _apply_column_checks(self, df: DataFrame) -> DataFrame:
-        error_exprs = self.columns_checks.get("error_expr", [])
-        warning_exprs = self.columns_checks.get("warn_expr", [])
+        error_exprs = self._columns_checks.get("error_expr", [])
+        warning_exprs = self._columns_checks.get("warn_expr", [])
 
         if not error_exprs and not warning_exprs:
             empty_array_sql = "array_except(array(cast(null as string)), array(cast(null as string)))"
@@ -129,16 +154,16 @@ class QualityManager:
                   .withColumn("Warnings", expr(warnings_sql))
             )
         except Exception as e:
-            logger.error(f"Column Quality evaluation failed for '{self.table_name}': {str(e)}", exc_info=True)
+            logger.error(f"Column Quality evaluation failed for '{self._table_name}': {str(e)}", exc_info=True)
             raise RuntimeError(f"Column Quality evaluation failed. Check SQL expressions. Error: {str(e)}") from e
 
     # =========================================================================
-    # Step 3: Table Checks Sub-pipeline
+    # Private Step 3: Table Checks Sub-pipeline
     # =========================================================================
     def _apply_table_checks(self, df: DataFrame) -> DataFrame:
-        need_join_checks = self.table_checks.get("need_join_checks", [])
-        checks_list = self.table_checks.get("checks", [])
-        temp_views = self.table_checks.get("temp_views_to_create", [])
+        need_join_checks = self._table_checks.get("need_join_checks", [])
+        checks_list = self._table_checks.get("checks", [])
+        temp_views = self._table_checks.get("temp_views_to_create", [])
 
         if not need_join_checks and not checks_list:
             return df
@@ -201,7 +226,6 @@ class QualityManager:
 
             src_key = join_chk["source_key"]
             tgt_key = join_chk["target_key"]
-            select_cols = join_chk.get("select_cols", [])
             output_col = join_chk["output_col"]
 
             join_condition = (current_df[src_key] == ref_df[tgt_key])
@@ -211,7 +235,7 @@ class QualityManager:
             valid_flag_expr = when(ref_df[tgt_key].isNull(), 1).otherwise(0)
             current_df = current_df.withColumn(output_col, valid_flag_expr)
 
-            self.flags.append({
+            self._flags.append({
                 "flag_name": output_col,
                 "on_split_keep": join_chk.get("on_split_keep", False),
                 "is_freshness": join_chk.get("is_freshness", False)
@@ -229,64 +253,64 @@ class QualityManager:
             logger.debug(f"Running Table Check SQL Query:\n{sql_query}")
             return spark.sql(sql_query)
         except Exception as e:
-            logger.error(f"Table Quality evaluation failed for '{self.table_name}': {str(e)}", exc_info=True)
+            logger.error(f"Table Quality evaluation failed for '{self._table_name}': {str(e)}", exc_info=True)
             raise RuntimeError(f"Table Quality evaluation failed: {str(e)}") from e
 
     # =========================================================================
-    # Post-processing Helpers
+    # Private Post-processing Helpers
     # =========================================================================
     def _handle_persistence(self, persist_df: bool, storage_level: StorageLevel) -> None:
-        if persist_df and self.final_df is not None:
+        if persist_df and self._final_df is not None:
             try:
-                if not self.final_df.is_cached:
+                if not self._final_df.is_cached:
                     logger.info(f"Persisting evaluated DataFrame using storage level: {storage_level}")
-                    self.final_df.persist(storage_level)
+                    self._final_df.persist(storage_level)
             except Exception as e:
                 logger.warning(f"Failed to persist DataFrame: {str(e)}")
 
     def _route_data_outputs(self, action: str) -> Tuple[DataFrame, ...]:
         if action.lower() == "keep":
             logger.info("Routing data action: KEEP (Returning full DataFrame)")
-            return (self.final_df,)
+            return (self._final_df,)
         else:
             logger.info("Routing data action: SPLIT (Splitting into valid & invalid DataFrames)")
-            valid_df, invalid_df = self.split_df(df=self.final_df)
+            valid_df, invalid_df = QualityManager._split_df_internal(df=self._final_df, flags=self._flags, table_name=self._table_name)
             return (valid_df, invalid_df)
 
     def _generate_and_parse_metrics(self, batch_id: Any = None) -> List[DataFrame]:
         metrics_dict = MonitorManager.generate_metrics(
-            df=self.final_df,
-            table_name=self.table_name,
-            flags=self.flags,
-            check_summary=self.check_summary,
-            error_suffixes=self.registered_error_suffixes,
+            df=self._final_df,
+            table_name=self._table_name,
+            flags=self._flags,
+            check_summary=self._check_summary,
+            error_suffixes=self._registered_error_suffixes,
             batch_id=batch_id
         )
 
         extracted_metrics = []
 
-        if self.check_summary.get("schema_checks_exist", False):
+        if self._check_summary.get("schema_checks_exist", False):
             if "schema_summary" in metrics_dict:
                 extracted_metrics.append(metrics_dict["schema_summary"])
             if "schema_monitor_details" in metrics_dict:
                 extracted_metrics.append(metrics_dict["schema_monitor_details"])
 
-        has_active_flags = len(self.flags) > 0
+        has_active_flags = len(self._flags) > 0
         requires_data_scan = (
-            self.check_summary.get("columns_checks_exist", False)
-            or self.check_summary.get("table_checks_exist", False)
+            self._check_summary.get("columns_checks_exist", False)
+            or self._check_summary.get("table_checks_exist", False)
             or has_active_flags
         )
 
         if requires_data_scan and "data_monitor_summary" in metrics_dict:
             extracted_metrics.append(metrics_dict["data_monitor_summary"])
 
-        if self.check_summary.get("columns_checks_exist", False) and "per_column_metrics" in metrics_dict:
+        if self._check_summary.get("columns_checks_exist", False) and "per_column_metrics" in metrics_dict:
             extracted_metrics.append(metrics_dict["per_column_metrics"])
 
         has_error_type_scope = (
-            self.check_summary.get("table_checks_exist", False)
-            or self.check_summary.get("columns_checks_exist", False)
+            self._check_summary.get("table_checks_exist", False)
+            or self._check_summary.get("columns_checks_exist", False)
         )
         if has_error_type_scope and "per_error_type_metrics" in metrics_dict:
             extracted_metrics.append(metrics_dict["per_error_type_metrics"])
@@ -301,19 +325,20 @@ class QualityManager:
             
             if matches:
                 flag_name = matches[-1]
-                self.flags.append({
+                self._flags.append({
                     "flag_name": flag_name,
                     "on_split_keep": check.get("on_split_keep", False),
                     "is_freshness": check.get("is_freshness", False)
                 })
                 logger.debug(f"Registered table flag: '{flag_name}'")
 
-    def split_df(self, df: DataFrame) -> Tuple[DataFrame, DataFrame]:
+    @staticmethod
+    def _split_df_internal(df: DataFrame, flags: List[Dict[str, Any]], table_name: str = "") -> Tuple[DataFrame, DataFrame]:
         try:
             valid_conditions = ["size(Errors) == 0"]
             invalid_conditions = ["size(Errors) > 0"]
 
-            for flag_info in self.flags:
+            for flag_info in flags:
                 if not flag_info.get("on_split_keep", False):
                     flag_name = flag_info["flag_name"]
                     valid_conditions.append(f"coalesce(`{flag_name}`, 0) == 0")
@@ -331,13 +356,18 @@ class QualityManager:
             return valid_df, invalid_df
 
         except Exception as e:
-            logger.error(f"DataFrame split operation failed for '{self.table_name}': {str(e)}", exc_info=True)
+            logger.error(f"DataFrame split operation failed for '{table_name}': {str(e)}", exc_info=True)
             raise RuntimeError(f"DataFrame split operation failed: {str(e)}") from e
 
-    def unpersist(self) -> None:
+    @staticmethod
+    def split_df(df: DataFrame, flags: Optional[List[Dict[str, Any]]] = None) -> Tuple[DataFrame, DataFrame]:
+        return QualityManager._split_df_internal(df, flags or [])
+
+    @staticmethod
+    def unpersist(df: DataFrame) -> None:
         try:
-            if self.final_df is not None and self.final_df.is_cached:
-                self.final_df.unpersist()
-                logger.info(f"Unpersisted evaluated DataFrame for '{self.table_name}'")
+            if df is not None and df.is_cached:
+                df.unpersist()
+                logger.info("Unpersisted evaluated DataFrame")
         except Exception as e:
             logger.warning(f"Unpersist warning: {str(e)}")

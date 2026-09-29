@@ -1,6 +1,6 @@
 import os
 import yaml
-from yamlpipe.utility.logger import setup_logger, get_logger
+from yamlpipe.utility.logger import get_logger
 
 logger = get_logger("ProjectSetter")
 
@@ -14,20 +14,20 @@ def set_project(project_dir: str = ".") -> str:
         target_dir = os.path.abspath(project_dir)
 
         # 1. Initialize logging before any file/folder creation
-        setup_logger(target_dir)
         logger.info(f"Initializing project setup at target directory: {target_dir}")
 
         # Physical directories inside project_dir
         folders = [
             os.path.join(target_dir, "custom_checks"),
             os.path.join(target_dir, "functions"),
-            os.path.join(target_dir, "pipeline"),
+            os.path.join(target_dir, "pipeline"),  # Root level pipeline folder
             os.path.join(target_dir, "vars"),
             os.path.join(target_dir, "yaml_configs", "transformation_rules"),
             os.path.join(target_dir, "yaml_configs", "quality_gate"),
             # Dynamic Compilation Cache Folders
             os.path.join(target_dir, "parsed", "transformation_rules"),
             os.path.join(target_dir, "parsed", "quality_gate"),
+            os.path.join(target_dir, "parsed", "pipeline"),
             os.path.join(target_dir, "parsed", "vars"),
         ]
 
@@ -49,7 +49,7 @@ def set_project(project_dir: str = ".") -> str:
 
         logger.info(f"Generated root project config at: {project_yml_path}")
 
-        # 3. Create .gitignore inside target_dir (ignore parsed cache and log files)
+        # 3. Create .gitignore inside target_dir
         gitignore_path = os.path.join(target_dir, ".gitignore")
         gitignore_content = "/parsed\npipe.log\n"
 

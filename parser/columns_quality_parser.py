@@ -35,7 +35,6 @@ class ColumnQualityParser:
         registered_error_suffixes: Set[str] = set()
         custom_checks_used: Set[str] = set()
 
-        # Parse all entries directly without templating expansion
         for idx, col_entry in enumerate(columns_checks_config, start=1):
             if not isinstance(col_entry, dict):
                 logger.warning(f"Skipping entry #{idx}: Expected dict, got {type(col_entry).__name__}")
@@ -57,20 +56,25 @@ class ColumnQualityParser:
                             custom_checks_used.add(custom_script)
 
                     sql_expr, severity, suffix = ColumnQualityRegistry.router(check, column_name)
-                    cleaned_sql = sql_expr.strip()
+                    
+                    # Normalize single SQL string or list into an iterable list
+                    sql_list = sql_expr if isinstance(sql_expr, list) else [sql_expr]
+                    suffix_list = suffix if isinstance(suffix, list) else ([suffix] if suffix else [])
 
-                    if suffix:
-                        registered_error_suffixes.add(suffix)
+                    for suf in suffix_list:
+                        registered_error_suffixes.add(suf)
 
-                    if severity == "error":
-                        logger.debug(f"Added ERROR expression for '{column_name}': {cleaned_sql}")
-                        error_expressions.append(cleaned_sql)
-                    elif severity in ("warn", "warning"):
-                        logger.debug(f"Added WARN expression for '{column_name}': {cleaned_sql}")
-                        warn_expressions.append(cleaned_sql)
-                    else:
-                        logger.debug(f"Added WARN expression (default) for '{column_name}': {cleaned_sql}")
-                        warn_expressions.append(cleaned_sql)
+                    for sql_item in sql_list:
+                        cleaned_sql = sql_item.strip()
+                        if severity == "error":
+                            logger.debug(f"Added ERROR expression for '{column_name}': {cleaned_sql}")
+                            error_expressions.append(cleaned_sql)
+                        elif severity in ("warn", "warning"):
+                            logger.debug(f"Added WARN expression for '{column_name}': {cleaned_sql}")
+                            warn_expressions.append(cleaned_sql)
+                        else:
+                            logger.debug(f"Added WARN expression (default) for '{column_name}': {cleaned_sql}")
+                            warn_expressions.append(cleaned_sql)
 
                 except Exception as e:
                     check_identifier = check.get("check_type") or check.get("type") or "unknown"
@@ -144,7 +148,6 @@ class ColumnQualityParser:
             for resolved_payload, col in expanded_checks:
                 target_col = col or resolved_payload.get("column")
                 
-                # Skip generation if no real column was resolved (prevents generating 'table_check')
                 if not target_col or target_col == "table_check":
                     logger.debug(f"Skipping check expansion for pseudo/table column target: '{target_col}'")
                     continue
