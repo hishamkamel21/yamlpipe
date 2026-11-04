@@ -17,7 +17,8 @@ class TransformationParser:
         visited_refs: Optional[Set[str]] = None,
     ) -> Dict[str, Any]:
         """
-        Parses transformation configurations. Supports linked single files or full directories via 'run_ref'.
+        Parses transformation configurations. Top-level 'rules' list can contain expressions,
+        function calls, or inline 'join' / 'joins' definitions.
         """
         if not isinstance(raw_config, dict):
             raise TypeError(
@@ -27,7 +28,7 @@ class TransformationParser:
         file_map = file_map or {}
         visited_refs = visited_refs or set()
 
-        # Resolve DAG / modular references first
+        # Resolve DAG / modular references
         resolved_config = cls._resolve_references(raw_config, file_map, visited_refs)
         clean_config = cls._sanitize_dict(resolved_config)
 
@@ -37,61 +38,61 @@ class TransformationParser:
         parsed_stages: List[Dict[str, Any]] = []
         registered_aliases: List[str] = [main_alias]
 
-        if "stages" in clean_config and isinstance(clean_config["stages"], list):
+        # Get top-level rules (or fallback to legacy stages format)
+        raw_rules = clean_config.get("rules", [])
+        if not raw_rules and "stages" in clean_config and isinstance(clean_config["stages"], list):
+            # Flatten legacy stages into rules list
+            raw_rules = []
             for stage in clean_config["stages"]:
-                if not isinstance(stage, dict):
+                if isinstance(stage, dict):
+                    if "joins" in stage:
+                        raw_rules.append({"joins": stage["joins"]})
+                    elif "rules" in stage:
+                        raw_rules.extend(stage.get("rules", []))
+
+        current_rules_buffer = []
+
+        def flush_rules_buffer():
+            nonlocal current_rules_buffer
+            if current_rules_buffer:
+                parsed_stages.append({"type": "rules", "data": current_rules_buffer})
+                current_rules_buffer = []
+
+        if isinstance(raw_rules, list):
+            for item in raw_rules:
+                if not isinstance(item, dict):
                     continue
 
-                if "joins" in stage:
-                    raw_joins = stage.get("joins", [])
+                # Handle join / joins inside rules sequence
+                if "join" in item or "joins" in item:
+                    flush_rules_buffer()
+                    raw_join_data = item.get("join") if "join" in item else item.get("joins")
+                    
                     parsed_joins = []
-                    if isinstance(raw_joins, list):
-                        for join_item in raw_joins:
+                    if isinstance(raw_join_data, dict):
+                        parsed_join = cls._parse_join(cls._sanitize_dict(raw_join_data))
+                        parsed_joins.append(parsed_join)
+                        if parsed_join.get("alias"):
+                            registered_aliases.append(parsed_join["alias"])
+                    elif isinstance(raw_join_data, list):
+                        for join_item in raw_join_data:
                             if isinstance(join_item, dict):
                                 parsed_join = cls._parse_join(cls._sanitize_dict(join_item))
                                 parsed_joins.append(parsed_join)
                                 if parsed_join.get("alias"):
                                     registered_aliases.append(parsed_join["alias"])
-                    parsed_stages.append({"type": "joins", "data": parsed_joins})
 
-                elif "rules" in stage:
-                    raw_rules = stage.get("rules", [])
-                    parsed_rules = []
-                    if isinstance(raw_rules, list):
-                        for rule_item in raw_rules:
-                            if isinstance(rule_item, dict):
-                                sanitized_rule = cls._sanitize_dict(rule_item)
-                                expanded = TransformationRegistry.process_rule(sanitized_rule)
-                                if expanded:
-                                    parsed_rules.extend(expanded)
+                    if parsed_joins:
+                        parsed_stages.append({"type": "joins", "data": parsed_joins})
 
-                    parsed_stages.append({"type": "rules", "data": parsed_rules})
+                # Handle standard transformation rules/expressions
+                else:
+                    sanitized_rule = cls._sanitize_dict(item)
+                    expanded = TransformationRegistry.process_rule(sanitized_rule)
+                    if expanded:
+                        current_rules_buffer.extend(expanded)
 
-        else:
-            raw_joins = clean_config.get("joins", [])
-            parsed_joins = []
-            if isinstance(raw_joins, list):
-                for join_item in raw_joins:
-                    if isinstance(join_item, dict):
-                        parsed_join = cls._parse_join(cls._sanitize_dict(join_item))
-                        parsed_joins.append(parsed_join)
-                        if parsed_join.get("alias"):
-                            registered_aliases.append(parsed_join["alias"])
-            if parsed_joins:
-                parsed_stages.append({"type": "joins", "data": parsed_joins})
-
-            raw_rules = clean_config.get("rules", [])
-            parsed_rules = []
-            if isinstance(raw_rules, list):
-                for rule_item in raw_rules:
-                    if isinstance(rule_item, dict):
-                        sanitized_rule = cls._sanitize_dict(rule_item)
-                        expanded = TransformationRegistry.process_rule(sanitized_rule)
-                        if expanded:
-                            parsed_rules.extend(expanded)
-
-            if parsed_rules:
-                parsed_stages.append({"type": "rules", "data": parsed_rules})
+            flush_rules_buffer()
 
         contained_functions = sorted(
             list(cls._extract_function_names(clean_config))
@@ -136,13 +137,13 @@ class TransformationParser:
         merged_config = {
             "table": current_config.get("table") or parent_resolved.get("table"),
             "alias": current_config.get("alias") or parent_resolved.get("alias"),
-            "stages": []
+            "rules": []
         }
 
-        parent_stages = parent_resolved.get("stages", [])
-        current_stages = current_config.get("stages", [])
+        parent_rules = parent_resolved.get("rules", parent_resolved.get("stages", []))
+        current_rules = current_config.get("rules", current_config.get("stages", []))
 
-        merged_config["stages"] = parent_stages + current_stages
+        merged_config["rules"] = parent_rules + current_rules
         return merged_config
 
     @classmethod

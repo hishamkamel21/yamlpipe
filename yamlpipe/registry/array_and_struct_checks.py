@@ -1,5 +1,5 @@
 from typing import Tuple 
-from yamlpipe.registry.struct_checks_registry import StructQualityChecks 
+#from yamlpipe.registry.struct_checks_registry import StructQualityChecks 
 from yamlpipe.registry.array_checks_registry import ArrayQualityChecks 
 
 
@@ -44,31 +44,31 @@ class ArrayAndStructChecks:
             # ------------------------------------------------------------------
             # Struct Checks (Mapping user check_types and standard check_types)
             # ------------------------------------------------------------------
-            "struct_not_empty": StructQualityChecks.not_empty_check,
+            #"struct_not_empty": StructQualityChecks.not_empty_check,
 
-            "feilds_not_null": StructQualityChecks.fields_not_null_check,
-            "struct_fields_not_null": StructQualityChecks.fields_not_null_check,
-            "fields_not_null": StructQualityChecks.fields_not_null_check,
+            #"feilds_not_null": StructQualityChecks.fields_not_null_check,
+            #"struct_fields_not_null": StructQualityChecks.fields_not_null_check,
+            #"fields_not_null": StructQualityChecks.fields_not_null_check,
 
-            "feild_not_null": StructQualityChecks.field_not_null_check,
-            "struct_field_not_null": StructQualityChecks.field_not_null_check,
-            "field_not_null": StructQualityChecks.field_not_null_check,
+            #"feild_not_null": StructQualityChecks.field_not_null_check,
+            #"struct_field_not_null": StructQualityChecks.field_not_null_check,
+            #"field_not_null": StructQualityChecks.field_not_null_check,
 
-            "feild_regex_match": StructQualityChecks.field_regex_check,
-            "struct_field_regex": StructQualityChecks.field_regex_check,
-            "field_regex_match": StructQualityChecks.field_regex_check,
+            #"feild_regex_match": StructQualityChecks.field_regex_check,
+            #"struct_field_regex": StructQualityChecks.field_regex_check,
+            #"field_regex_match": StructQualityChecks.field_regex_check,
 
-            "feild_length": StructQualityChecks.field_length_check,
-            "struct_field_length": StructQualityChecks.field_length_check,
-            "field_length": StructQualityChecks.field_length_check,
+            #"feild_length": StructQualityChecks.field_length_check,
+            #"struct_field_length": StructQualityChecks.field_length_check,
+            #"field_length": StructQualityChecks.field_length_check,
 
-            "feild_range": StructQualityChecks.field_range_check,
-            "struct_field_range": StructQualityChecks.field_range_check,
-            "field_range": StructQualityChecks.field_range_check,
+            #"feild_range": StructQualityChecks.field_range_check,
+            #"struct_field_range": StructQualityChecks.field_range_check,
+            #"field_range": StructQualityChecks.field_range_check,
 
-            "feild_values_in_list": StructQualityChecks.field_values_in_list_check,
-            "struct_field_values_in_list": StructQualityChecks.field_values_in_list_check,
-            "field_values_in_list": StructQualityChecks.field_values_in_list_check,
+            #"feild_values_in_list": StructQualityChecks.field_values_in_list_check,
+            #"struct_field_values_in_list": StructQualityChecks.field_values_in_list_check,
+            #"field_values_in_list": StructQualityChecks.field_values_in_list_check,
         }
 
         handler = dispatch.get(check_type)

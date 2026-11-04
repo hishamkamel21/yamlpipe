@@ -12,6 +12,7 @@ class ColumnQualityParser:
 
     ALLOWED_MULTI_COLUMN_CHECK_TYPES: Set[str] = {
         "custom",
+        "custom_check",
         "compare",
         "compare_columns",
     }
@@ -43,14 +44,15 @@ class ColumnQualityParser:
             for check, column_name in cls._for_each_column(col_entry):
                 try:
                     check_type = check.get("check_type") or check.get("type")
+                    custom_script = (
+                        check.get("custom_check")
+                        or check.get("custom_check_name")
+                        or check.get("script")
+                        or check.get("check_name")
+                        or check.get("the_check")
+                    )
 
-                    if check_type == "custom" or check.get("is_custom"):
-                        custom_script = (
-                            check.get("custom_check_name")
-                            or check.get("script")
-                            or check.get("check_name")
-                            or check.get("the_check")
-                        )
+                    if check_type in ("custom", "custom_check") or check.get("is_custom") or check.get("custom_check"):
                         if custom_script:
                             logger.debug(f"Registered custom check script '{custom_script}' for column '{column_name}'")
                             custom_checks_used.add(custom_script)
@@ -77,7 +79,12 @@ class ColumnQualityParser:
                             warn_expressions.append(cleaned_sql)
 
                 except Exception as e:
-                    check_identifier = check.get("check_type") or check.get("type") or "unknown"
+                    check_identifier = (
+                        check.get("custom_check")
+                        or check.get("check_type")
+                        or check.get("type")
+                        or "unknown"
+                    )
                     logger.error(
                         f"Failed to parse check '{check_identifier}' for column '{column_name}': {str(e)}",
                         exc_info=True
@@ -103,6 +110,14 @@ class ColumnQualityParser:
     def _for_each_column(cls, entry: Dict[str, Any]) -> Generator[Tuple[Dict[str, Any], str], None, None]:
         column_name = entry.get("column")
         check_type = entry.get("check_type") or entry.get("type")
+        custom_check_name = entry.get("custom_check")
+
+        # Normalize custom_check into a unified dict check structure
+        if custom_check_name and not check_type:
+            entry = dict(entry)
+            entry["check_type"] = "custom"
+            entry["check_name"] = custom_check_name
+            check_type = "custom"
 
         # 1. Column-First Format
         if column_name:
@@ -125,7 +140,7 @@ class ColumnQualityParser:
                 resolved_check = TemplateResolver.resolve_placeholders(entry, column_name)
                 yield resolved_check, column_name
 
-        # 2. Check-First Format
+        # 2. Check-First Format & Custom Checks
         elif check_type:
             if VariablesManager.is_var(check_type):
                 err_msg = f"Check-First format cannot use variables for 'check_type': '{check_type}'"
@@ -143,16 +158,22 @@ class ColumnQualityParser:
                 logger.error(err_msg)
                 raise ValueError(err_msg)
 
+            # Handle Standalone Custom Check without for_each / columns
+            if not has_iteration_list and check_type_str in ("custom", "custom_check"):
+                logger.debug(f"Processing standalone custom check entry '{custom_check_name or entry.get('check_name')}'")
+                yield entry, ""
+                return
+
             logger.debug(f"Expanding Check-First entry for check_type '{check_type}'")
             expanded_checks = TemplateResolver.resolve_and_expand(entry)
             for resolved_payload, col in expanded_checks:
-                target_col = col or resolved_payload.get("column")
+                target_col = col or resolved_payload.get("column") or ""
                 
-                if not target_col or target_col == "table_check":
+                if target_col == "table_check":
                     logger.debug(f"Skipping check expansion for pseudo/table column target: '{target_col}'")
                     continue
                     
                 yield resolved_payload, target_col
 
         else:
-            logger.warning(f"Invalid YAML check entry format (missing both 'column' and 'check_type'/'type'): {entry}")
+            logger.warning(f"Invalid YAML check entry format (missing 'column', 'check_type', or 'custom_check'): {entry}")

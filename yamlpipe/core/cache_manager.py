@@ -137,6 +137,29 @@ class CacheManager:
             return default_structure
 
     @staticmethod
+    def _load_dependencies_map(deps_file_path: str) -> Dict[str, Any]:
+        if not os.path.exists(deps_file_path):
+            return {}
+        try:
+            with open(deps_file_path, "r", encoding="utf-8") as f:
+                return json.load(f) or {}
+        except Exception:
+            return {}
+
+    @staticmethod
+    def _save_dependencies_map_atomic(deps_file_path: str, deps_data: Dict[str, Any]) -> None:
+        unique_id = uuid.uuid4().hex
+        temp_path = f"{deps_file_path}.tmp.{os.getpid()}_{unique_id}"
+        try:
+            with open(temp_path, "w", encoding="utf-8") as f:
+                json.dump(deps_data, f, indent=4, ensure_ascii=False)
+            os.replace(temp_path, deps_file_path)
+        except Exception as e:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+            logger.error(f"Failed writing dependencies map to '{deps_file_path}': {str(e)}")
+
+    @staticmethod
     def _save_hashes_atomic(hash_file_path: str, hash_data: Dict[str, Any]) -> None:
         import yaml
         unique_id = uuid.uuid4().hex
@@ -179,6 +202,13 @@ class CacheManager:
         json_cache_path = os.path.join(parsed_dir, f"{clean_selector_name}.json")
         hash_file_path = os.path.join(project_root, "parsed", "parsed_hash.yml")
 
+        # Dependency tracking file paths for quality_gate and transformation_rules
+        deps_file_name = None
+        if subfolder == "quality_gate":
+            deps_file_name = os.path.join(os.path.join(project_root, "parsed"), "quality_gate_dependencies.json")
+        elif subfolder == "transformation_rules":
+            deps_file_name = os.path.join(os.path.join(project_root, "parsed"), "transformation_rules_dependencies.json")
+
         resource_lock = ReentrantFileLock(os.path.join(parsed_locks_dir, f".lock_{clean_selector_name}"), timeout=30)
         hash_lock = ReentrantFileLock(os.path.join(global_locks_dir, ".hash_registry.lock"), timeout=30)
 
@@ -209,7 +239,7 @@ class CacheManager:
                         func_deps = cached_data.get("ContainFunctionsFrom", [])
                         custom_check_deps = cached_data.get("ContainCustomChecksFrom", [])
 
-                        # 1. Check Var Dependencies
+                        # 1. Check Var Dependencies (via registry / explicit file check)
                         for var_sel in var_deps:
                             var_path = cls._resolve_yaml_target(project_root, "vars", var_sel)
                             curr_var_hash = cls._get_target_hashes(var_path)
@@ -251,6 +281,45 @@ class CacheManager:
                                     recompile_reason = f"Detected change in Python custom quality check: '{check_name}' ({check_path})"
                                     logger.info(recompile_reason)
                                     break
+
+                        # 5. Check via specific subfolder dependencies map if available (guards against multi-rule side effects)
+                        if not recompile_reason and deps_file_name:
+                            deps_map = cls._load_dependencies_map(deps_file_name)
+                            selector_deps = deps_map.get(clean_selector_name, {})
+                            
+                            # Validate recorded custom check hashes or function hashes inside dependency tracking map
+                            check_or_func_key = "custom_checks_from" if subfolder == "quality_gate" else "functions_from"
+                            for cc_entry in selector_deps.get(check_or_func_key, []):
+                                for name_key, recorded_hash in cc_entry.items():
+                                    try:
+                                        if subfolder == "quality_gate":
+                                            target_path = cls._resolve_custom_check_path(project_root, name_key)
+                                        else:
+                                            target_path = cls._resolve_function_path(project_root, name_key)
+                                            
+                                        if cls._compute_md5(target_path) != recorded_hash:
+                                            recompile_reason = f"Drift detected in dependency mapping for '{name_key}'"
+                                            logger.info(recompile_reason)
+                                            break
+                                    except Exception:
+                                        pass
+                                if recompile_reason:
+                                    break
+
+                            # Validate recorded variable hashes inside dependency tracking map
+                            if not recompile_reason:
+                                for var_entry in selector_deps.get("vars_from", []):
+                                    for v_name, recorded_hash in var_entry.items():
+                                        try:
+                                            v_path = cls._resolve_yaml_target(project_root, "vars", v_name)
+                                            if cls._get_target_hashes(v_path) != recorded_hash:
+                                                recompile_reason = f"Drift detected in dependency mapping for var: '{v_name}'"
+                                                logger.info(recompile_reason)
+                                                break
+                                        except Exception:
+                                            pass
+                                    if recompile_reason:
+                                        break
 
                         if not recompile_reason:
                             logger.info(f"[Cache HIT] Loaded valid compiled JSON cache for '{subfolder}/{selector}'")
@@ -341,19 +410,22 @@ class CacheManager:
                 os.replace(temp_json_path, json_cache_path)
                 logger.info(f"Successfully cached compiled JSON to '{json_cache_path}'")
 
-                # Update global hashes registry
+                # Update global hashes registry and dependency snapshot files
                 with hash_lock:
                     logger.debug("Updating global hash registry with latest dependency states...")
                     latest_hashes = cls._load_hashes(hash_file_path)
                     latest_hashes.setdefault(subfolder, {})[selector] = current_raw_hash
 
-                    # Log tracked dependencies
+                    # Build dependency list mapping snapshots for specific dependencies files
                     vars_list = compiled_result.get("ContainVarsFrom", [])
+                    vars_snapshots = []
                     if vars_list:
                         logger.debug(f"Tracking {len(vars_list)} variable dependency file(s): {vars_list}")
                     for var_sel in vars_list:
                         var_path = cls._resolve_yaml_target(project_root, "vars", var_sel)
-                        latest_hashes["vars"][var_sel] = cls._get_target_hashes(var_path)
+                        v_hash = cls._get_target_hashes(var_path)
+                        latest_hashes["vars"][var_sel] = v_hash
+                        vars_snapshots.append({var_sel: v_hash})
 
                     tpls_list = compiled_result.get("ContainTemplatesFrom", [])
                     if tpls_list:
@@ -363,20 +435,41 @@ class CacheManager:
                         latest_hashes["templates"][tpl_sel] = cls._get_target_hashes(tpl_path)
 
                     funcs_list = compiled_result.get("ContainFunctionsFrom", [])
+                    funcs_snapshots = []
                     if funcs_list:
                         logger.debug(f"Tracking {len(funcs_list)} function dependency file(s): {funcs_list}")
                     for func_name in funcs_list:
                         func_path = cls._resolve_function_path(project_root, func_name)
-                        latest_hashes["functions"][func_name] = cls._compute_md5(func_path)
+                        f_hash = cls._compute_md5(func_path)
+                        latest_hashes["functions"][func_name] = f_hash
+                        funcs_snapshots.append({func_name: f_hash})
 
                     checks_list = compiled_result.get("ContainCustomChecksFrom", [])
+                    checks_snapshots = []
                     if checks_list:
                         logger.debug(f"Tracking {len(checks_list)} custom quality check dependency file(s): {checks_list}")
                     for check_name in checks_list:
                         check_path = cls._resolve_custom_check_path(project_root, check_name)
-                        latest_hashes["custom_checks"][check_name] = cls._compute_md5(check_path)
+                        c_hash = cls._compute_md5(check_path)
+                        latest_hashes["custom_checks"][check_name] = c_hash
+                        checks_snapshots.append({check_name: c_hash})
 
                     cls._save_hashes_atomic(hash_file_path, latest_hashes)
+
+                    # Update and persist dependency snapshot file (e.g. quality_gate_dependencies.json or transformation_rules_dependencies.json)
+                    if deps_file_name:
+                        deps_map = cls._load_dependencies_map(deps_file_name)
+                        if subfolder == "quality_gate":
+                            deps_map[clean_selector_name] = {
+                                "vars_from": vars_snapshots,
+                                "custom_checks_from": checks_snapshots
+                            }
+                        else:  # transformation_rules
+                            deps_map[clean_selector_name] = {
+                                "vars_from": vars_snapshots,
+                                "functions_from": funcs_snapshots
+                            }
+                        cls._save_dependencies_map_atomic(deps_file_name, deps_map)
 
                 return compiled_result
 

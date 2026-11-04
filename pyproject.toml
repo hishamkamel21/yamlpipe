@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "yamlpipe"
+version = "0.1.0"
+dependencies = [
+    "pyyaml",
+    "pyspark",
+    "filelock",
+    "click"
+]
+
+[project.scripts]
+yp = "yamlpipe.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]

@@ -287,43 +287,66 @@ class ColumnQualityRegistry:
 
     @staticmethod
     def custom_check(check: dict, column: str):
-        severity, when_cond, _ = ColumnQualityRegistry._extract_base_params(check, column)
-        
+        severity, when_cond, col_expr = ColumnQualityRegistry._extract_base_params(check, column)
+
+        # 1. Direct Inline SQL Expression
         if "sql_expr" in check:
             sql_condition = Helper.clean_multiline_sql(check["sql_expr"])
-            
-            check_alias = check.get("name") or check.get("check_name") or "SQL_EXPR"
+
+            check_alias = (
+                check.get("custom_check")
+                or check.get("name")
+                or check.get("check_name")
+                or "SQL_EXPR"
+            )
             error_suffix = f"{check_alias.upper()}_ERROR"
+            
+            error_tag = f"{column}_{error_suffix}" if column else error_suffix
 
             sql = f"""
             CASE
                 WHEN ({when_cond}) AND NOT ({sql_condition})
-                THEN array('{column}_{error_suffix}')
+                THEN array('{error_tag}')
                 ELSE {ColumnQualityRegistry.EMPTY_ARRAY_SQL}
             END
             """
             return sql, severity, error_suffix
 
-        elif "the_check" in check:
-            check_name = check["the_check"]
-            error_suffix = f"{check_name.upper()}_ERROR"
+        # 2. Dynamic Custom Function Script (via custom_check, check_name, the_check, or script)
+        check_name = (
+            check.get("custom_check")
+            or check.get("the_check")
+            or check.get("check_name")
+            or check.get("script")
+        )
+
+        if check_name:
+            error_suffix = f"{str(check_name).upper()}_ERROR"
             params = check.get("params", {})
 
+            # Auto-inject col/column into params if defined for column-level checks
             if isinstance(params, dict):
+                if column and "col" not in params and "column" not in params:
+                    params["col"] = col_expr or column
                 check_expr = ModuleLoader.custom_checks_loader(check_name, **params)
             elif isinstance(params, list):
                 check_expr = ModuleLoader.custom_checks_loader(check_name, *params)
             else:
                 check_expr = ModuleLoader.custom_checks_loader(check_name, params)
 
+            error_tag = f"{column}_{error_suffix}" if column else error_suffix
+
             sql = f"""
             CASE
-                WHEN ({when_cond}) AND ({check_expr})
-                THEN array('{column}_{error_suffix}')
+                WHEN ({when_cond}) AND NOT ({check_expr})
+                THEN array('{error_tag}')
                 ELSE {ColumnQualityRegistry.EMPTY_ARRAY_SQL}
             END
             """
             return sql, severity, error_suffix
 
-        else:
-            raise KeyError(f"Custom check on '{column}' requires either 'sql_expr' or 'the_check' field.")
+        # 3. Fallback Exception if no valid fields exist
+        raise KeyError(
+            f"Custom check on column '{column}' requires either 'sql_expr', "
+            f"'custom_check', 'check_name', or 'the_check'."
+        )

@@ -15,7 +15,7 @@ def apply_transformations(parsed_config: Dict[str, Any], df: DataFrame) -> DataF
     """
     Direct functional entry point for users to run pipeline transformations.
     
-    :param parsed_config: Dictionary containing pipeline specs and stages.
+    :param parsed_config: Dictionary containing pipeline specs and parsed stages.
     :param df: Input PySpark DataFrame.
     :return: Transformed PySpark DataFrame.
     """
