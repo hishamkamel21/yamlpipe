@@ -6,7 +6,7 @@ import threading
 import uuid
 from typing import Any, Dict, List, Union
 from filelock import FileLock, Timeout
-from yamlpipe.utility.logger import get_logger
+from yamlpipe.yamlpipe.utility.logger import get_logger
 
 logger = get_logger("[ CacheManager ]")
 

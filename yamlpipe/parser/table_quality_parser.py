@@ -1,10 +1,10 @@
 import logging
 import uuid
 from typing import Any, Dict, List
-from yamlpipe.registry.table_quality_checks import TableQualityRegistry
-from yamlpipe.core.vars_manager import VariablesManager
-from yamlpipe.utility.helper import Helper
-from yamlpipe.utility.logger import get_logger
+from yamlpipe.yamlpipe.registry.table_quality_checks import TableQualityRegistry
+from yamlpipe.yamlpipe.core.vars_manager import VariablesManager
+from yamlpipe.yamlpipe.utility.helper import Helper
+from yamlpipe.yamlpipe.utility.logger import get_logger
 
 logger = get_logger("[ TableQualityParser ]")
 

@@ -1,9 +1,9 @@
 import logging
 from typing import Any, Dict, Set
-from yamlpipe.parser.columns_quality_parser import ColumnQualityParser
-from yamlpipe.parser.schema_checks_parser import SchemaQualityParser
-from yamlpipe.parser.table_quality_parser import TableQualityParser
-from yamlpipe.utility.logger import get_logger
+from yamlpipe.yamlpipe.parser.columns_quality_parser import ColumnQualityParser
+from yamlpipe.yamlpipe.parser.schema_checks_parser import SchemaQualityParser
+from yamlpipe.yamlpipe.parser.table_quality_parser import TableQualityParser
+from yamlpipe.yamlpipe.utility.logger import get_logger
 
 logger = get_logger("[ QualityChecksParser ]")
 

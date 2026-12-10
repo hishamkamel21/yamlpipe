@@ -1,8 +1,8 @@
 import os
 import sys
 import click
-from yamlpipe.setter import set_project
-from yamlpipe.utility.logger import get_logger
+from yamlpipe.yamlpipe.setter import set_project
+from yamlpipe.yamlpipe.utility.logger import get_logger
 
 logger = get_logger("[ CLI Init ]")
 

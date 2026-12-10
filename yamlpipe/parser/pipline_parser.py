@@ -1,7 +1,7 @@
 import logging
 from typing import Any, Dict, Union
 
-from yamlpipe.utility.logger import get_logger
+from yamlpipe.yamlpipe.utility.logger import get_logger
 
 logger = get_logger("[ PipelineParser ]")
 

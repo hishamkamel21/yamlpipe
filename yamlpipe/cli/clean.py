@@ -2,9 +2,9 @@ import sys
 import click
 from typing import Optional
 
-from yamlpipe.cleaner import clean
-from yamlpipe.utility.helper import Helper
-from yamlpipe.utility.logger import get_logger
+from yamlpipe.yamlpipe.cleaner import clean
+from yamlpipe.yamlpipe.utility.helper import Helper
+from yamlpipe.yamlpipe.utility.logger import get_logger
 
 logger = get_logger("[ CLI Clean ]")
 

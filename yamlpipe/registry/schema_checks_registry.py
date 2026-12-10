@@ -2,7 +2,7 @@ from typing import Dict, List, Tuple, Any
 from pyspark.sql import DataFrame
 from pyspark.sql.functions import expr
 
-from yamlpipe.utility.enums import DataTypeAlias
+from yamlpipe.yamlpipe.utility.enums import DataTypeAlias
 
 
 class SchemaQualityRegistry:

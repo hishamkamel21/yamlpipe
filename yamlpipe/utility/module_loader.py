@@ -3,7 +3,7 @@ import os
 import logging
 import yaml
 from typing import Optional
-from yamlpipe.utility.helper import Helper
+from yamlpipe.yamlpipe.utility.helper import Helper
 
 logger = logging.getLogger("ModuleLoader")
 

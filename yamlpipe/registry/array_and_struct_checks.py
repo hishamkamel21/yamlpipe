@@ -1,6 +1,6 @@
 from typing import Tuple 
 #from yamlpipe.registry.struct_checks_registry import StructQualityChecks 
-from yamlpipe.registry.array_checks_registry import ArrayQualityChecks 
+from yamlpipe.yamlpipe.registry.array_checks_registry import ArrayQualityChecks 
 
 
 class ArrayAndStructChecks:

@@ -1,9 +1,9 @@
 import logging
 from typing import Any, Dict, Generator, List, Set, Tuple
-from yamlpipe.core.vars_manager import VariablesManager
-from yamlpipe.registry.columns_quality_registry import ColumnQualityRegistry
-from yamlpipe.utility.placeholder_resolver import TemplateResolver 
-from yamlpipe.utility.logger import get_logger
+from yamlpipe.yamlpipe.core.vars_manager import VariablesManager
+from yamlpipe.yamlpipe.registry.columns_quality_registry import ColumnQualityRegistry
+from yamlpipe.yamlpipe.utility.placeholder_resolver import TemplateResolver 
+from yamlpipe.yamlpipe.utility.logger import get_logger
 
 logger = get_logger("[ ColumnQualityParser ]")
 

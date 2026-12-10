@@ -2,9 +2,9 @@ import logging
 from typing import Any, Dict, List, Optional, Tuple, Union
 from pyspark.sql import DataFrame
 
-from yamlpipe.getter import Getter
-from yamlpipe.core.transformation_manager import apply_transformations
-from yamlpipe.core.quality_manager import QualityManager
+from yamlpipe.yamlpipe.getter import Getter
+from yamlpipe.yamlpipe.core.transformation_manager import apply_transformations
+from yamlpipe.yamlpipe.core.quality_manager import QualityManager
 
 logger = logging.getLogger("[ PipelineManager ]")
 

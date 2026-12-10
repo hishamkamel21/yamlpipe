@@ -1,6 +1,6 @@
 import logging
 from typing import Dict, Any, Tuple, Union, Optional, List
-from yamlpipe.utility.helper import Helper
+from yamlpipe.yamlpipe.utility.helper import Helper
 
 
 class TableQualityRegistry:

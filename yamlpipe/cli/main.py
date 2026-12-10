@@ -1,7 +1,7 @@
 import click
-from yamlpipe.cli.init import init_cmd
-from yamlpipe.cli.parser import parse_cmd
-from yamlpipe.cli.clean import clean_cmd
+from yamlpipe.yamlpipe.cli.init import init_cmd
+from yamlpipe.yamlpipe.cli.parser import parse_cmd
+from yamlpipe.yamlpipe.cli.clean import clean_cmd
 
 
 @click.group()

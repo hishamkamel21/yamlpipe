@@ -1,5 +1,5 @@
 from typing import Dict, Any
-from yamlpipe.core.vars_manager import VariablesManager
+from yamlpipe.yamlpipe.core.vars_manager import VariablesManager
 
 
 

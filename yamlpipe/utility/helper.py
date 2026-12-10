@@ -6,7 +6,7 @@ from typing import Any, Optional
 from pyspark.sql.functions import current_timestamp
 
 # Auto-initialized logger - writes to console & project_root/pipe.log instantly
-from yamlpipe.utility.logger import get_logger, find_project_root
+from yamlpipe.yamlpipe.utility.logger import get_logger, find_project_root
 
 logger = get_logger("Helper")
 

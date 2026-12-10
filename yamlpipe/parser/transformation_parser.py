@@ -1,7 +1,7 @@
 import logging
 from typing import Dict, Any, List, Set, Optional
-from yamlpipe.registry.transformation_registry import TransformationRegistry
-from yamlpipe.utility.logger import get_logger
+from yamlpipe.yamlpipe.registry.transformation_registry import TransformationRegistry
+from yamlpipe.yamlpipe.utility.logger import get_logger
 
 logger = get_logger("TransformationParser")
 
