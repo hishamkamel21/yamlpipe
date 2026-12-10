@@ -82,7 +82,7 @@ class VariablesManager:
 
     @classmethod
     def get_variable(cls, project_root: str, var_file: str, var_key: str) -> Any:
-        from yamlpipe.core.cache_manager import CacheManager
+        from yamlpipe.yamlpipe.core.cache_manager import CacheManager
         var_data = CacheManager.get_or_compile(
             project_root=project_root,
             subfolder="vars",

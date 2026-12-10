@@ -181,10 +181,10 @@ class CacheManager:
     ) -> Dict[str, Any]:
 
         import yaml
-        from yamlpipe.core.vars_manager import VariablesManager
-        from yamlpipe.parser.quality_checks_parser import QualityChecksParser
-        from yamlpipe.parser.transformation_parser import TransformationParser
-        from yamlpipe.parser.pipline_parser import PipelineParser
+        from yamlpipe.yamlpipe.core.vars_manager import VariablesManager
+        from yamlpipe.yamlpipe.parser.quality_checks_parser import QualityChecksParser
+        from yamlpipe.yamlpipe.parser.transformation_parser import TransformationParser
+        from yamlpipe.yamlpipe.parser.pipline_parser import PipelineParser
 
         logger.info(f"Cache check initiated for subfolder='{subfolder}', selector='{selector}'")
 
