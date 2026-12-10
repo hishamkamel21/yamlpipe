@@ -185,6 +185,8 @@ class TransformationParser:
         how = str(join_cfg.get("how", join_cfg.get("type", "left"))).lower()
         broadcast = bool(join_cfg.get("broadcast", False))
         on_clause = join_cfg.get("on_clause") or join_cfg.get("on", "")
+        filter_cond = join_cfg.get("filter")
+        select_cols = join_cfg.get("select_cols") or join_cfg.get("select")
         sql_clause = (
             join_cfg.get("sql")
             or f"{how.upper()} JOIN {target_table} AS `{tbl_alias}` ON {on_clause}"
@@ -196,5 +198,7 @@ class TransformationParser:
             "how": how,
             "broadcast": broadcast,
             "on_clause": on_clause,
+            "filter": filter_cond,
+            "select_cols": select_cols,
             "sql": sql_clause,
         }

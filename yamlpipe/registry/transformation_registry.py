@@ -23,6 +23,8 @@ class TransformationRegistry:
             return cls._handle_run(rule_cfg)
         elif "column" in rule_cfg and has_expr:
             return cls._handle_column_expr(rule_cfg)
+        elif "rename" in rule_cfg:
+            return cls._handle_rename(rule_cfg)
         else:
             return [rule_cfg]
 
@@ -117,4 +119,10 @@ class TransformationRegistry:
         return [{
             "column": str(rule_cfg.get("column", "")).strip(),
             "expression": str(expr_val).strip()
+        }]
+
+    @classmethod
+    def _handle_rename(cls, rule_cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
+        return [{
+            "rename": rule_cfg.get("rename", {})
         }]

@@ -96,7 +96,7 @@ class QualityManager:
         storage_level: StorageLevel = StorageLevel.MEMORY_AND_DISK
     ) -> Union[Tuple[Any, ...], DataFrame]:
         logger.info(f"Applying quality checks on table '{self._table_name}' (batch_id: {batch_id}, action: {action})")
-        
+
         current_df = self._df
         current_df = self._apply_schema_checks(current_df)
         current_df = self._apply_column_checks(current_df)
@@ -194,6 +194,7 @@ class QualityManager:
             path = view_meta.get("path")
             fmt = view_meta.get("format", "delta")
             filter_cond = view_meta.get("filter")
+            select_cols = view_meta.get("select_cols")
 
             if not view_name:
                 continue
@@ -208,6 +209,9 @@ class QualityManager:
             else:
                 continue
 
+            if select_cols:
+                ref_df = ref_df.select(*select_cols)
+
             if filter_cond:
                 ref_df = ref_df.filter(filter_cond)
 
@@ -220,6 +224,18 @@ class QualityManager:
         for join_chk in need_join_checks:
             ref_view_name = join_chk["ref_view"]
             ref_df = spark.table(ref_view_name)
+
+            select_cols = join_chk.get("select_cols")
+            if select_cols:
+                tgt_key = join_chk["target_key"]
+                cols_to_select = list(select_cols)
+                if tgt_key not in cols_to_select:
+                    cols_to_select.append(tgt_key)
+                ref_df = ref_df.select(*cols_to_select)
+
+            filter_cond = join_chk.get("filter")
+            if filter_cond:
+                ref_df = ref_df.filter(filter_cond)
 
             if join_chk.get("broadcast", True):
                 ref_df = broadcast(ref_df)
@@ -322,7 +338,7 @@ class QualityManager:
         for check in checks_list:
             expr_str = check.get("expr", "").strip()
             matches = re.findall(r"AS\s+[`]?([a-zA-Z0-9_]+)[`]?$", expr_str, re.IGNORECASE)
-            
+
             if matches:
                 flag_name = matches[-1]
                 self._flags.append({

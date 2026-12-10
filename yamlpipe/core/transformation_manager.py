@@ -102,6 +102,14 @@ class TransformationManager:
 
                 df = df.withColumn(target_col, F.expr(expr_str))
 
+            elif "rename" in rule:
+                rename_dict = rule["rename"]
+                if isinstance(rename_dict, dict):
+                    for old_col, new_col in rename_dict.items():
+                        cleaned_old = self._strip_prefix(str(old_col).strip())
+                        cleaned_new = str(new_col).strip().replace("`", "").replace('"', '')
+                        df = df.withColumnRenamed(cleaned_old, cleaned_new)
+
             elif "run" in rule:
                 run_expr = str(rule["run"]).strip()
                 if run_expr:
@@ -173,13 +181,32 @@ class TransformationManager:
             alias = join_item.get("alias")
             how = join_item.get("how", "inner")
             on_clause = join_item.get("on_clause")
+            filter_cond = join_item.get("filter")
+            select_cols = join_item.get("select_cols")
 
             if not table or not alias or not on_clause:
                 logger.warning(f"Skipping invalid join config item: {join_item}")
                 continue
 
             logger.info(f"Joining table '{table}' as '{alias}' using {how} join...")
-            right_df = self.spark.table(table).alias(alias)
+            right_df = self.spark.table(table)
+
+            if select_cols:
+                if isinstance(select_cols, list):
+                    right_df = right_df.select(*[F.col(f"`{c}`") for c in select_cols])
+                elif isinstance(select_cols, str):
+                    sanitized_select = self._sanitize_expression_quotes(select_cols.strip())
+                    raw_lines = [line.strip().rstrip(",") for line in sanitized_select.splitlines() if line.strip()]
+                    if raw_lines:
+                        full_expr_str = " , ".join(raw_lines)
+                        expr_list = [e.strip() for e in re.split(r',\s*(?![^()]*\))', full_expr_str) if e.strip()]
+                        right_df = right_df.selectExpr(*expr_list)
+
+            if filter_cond:
+                sanitized_filter = self._sanitize_expression_quotes(str(filter_cond).strip())
+                right_df = right_df.filter(F.expr(sanitized_filter))
+
+            right_df = right_df.alias(alias)
             joined_dfs[alias] = right_df
 
             if join_item.get("broadcast", False):
