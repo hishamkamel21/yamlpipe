@@ -1,7 +1,7 @@
 import logging
 from typing import Any, Dict, Optional
-from yamlpipe.core.cache_manager import CacheManager
-from yamlpipe.utility.helper import Helper
+from yamlpipe.yamlpipe.core.cache_manager import CacheManager
+from yamlpipe.yamlpipe.utility.helper import Helper
 
 logger = logging.getLogger("[ Getter ]")
 

@@ -1,7 +1,7 @@
 import os
 import json
 import yaml
-from yamlpipe.utility.logger import get_logger, attach_file_logger
+from yamlpipe.yamlpipe.utility.logger import get_logger, attach_file_logger
 
 logger = get_logger("ProjectSetter")
 
