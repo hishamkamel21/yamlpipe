@@ -144,7 +144,7 @@ stages:
 
 ```python
 from pyspark.sql import SparkSession
-from yamlpipe.yamlpipe.core.pipline_manager import PipelineManager
+from yamlpipe.core.pipline_manager import PipelineManager
 
 spark = SparkSession.builder.appName("yamlpipe-demo").getOrCreate()
 df = spark.read.parquet("data/customers")
@@ -161,8 +161,8 @@ valid_df, invalid_df, *metrics = PipelineManager.run_pipeline(
 You can also run a single piece on its own:
 
 ```python
-from yamlpipe.yamlpipe.getter import Getter
-from yamlpipe.yamlpipe.core.transformation_manager import apply_transformations
+from yamlpipe.getter import Getter
+from yamlpipe.core.transformation_manager import apply_transformations
 
 rules = Getter.get_transformation_rules(selector="customers", project_dir="my_project")
 out_df = apply_transformations(parsed_config=rules, df=df)

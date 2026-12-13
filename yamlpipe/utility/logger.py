@@ -7,7 +7,7 @@ from typing import Optional
 _LOG_FILE_PATH: Optional[str] = None
 
 
-def find_project_root(explicit_project_dir: Optional[str] = None) -> str:
+def _resolve_project_root(explicit_project_dir: Optional[str] = None) -> str:
     """
     Dynamically locates the active project directory root containing project.yml.
     
@@ -66,13 +66,36 @@ def find_project_root(explicit_project_dir: Optional[str] = None) -> str:
     return cwd
 
 
+def find_project_root(explicit_project_dir: Optional[str] = None) -> str:
+    """
+    Resolves the active project root and makes sure pipe.log is written inside it.
+
+    - If the user passed an explicit project dir, pipe.log is always attached there.
+    - If no dir was passed, the already-attached project log is kept (so the log
+      never jumps to another folder); otherwise it is attached to the resolved
+      project root, only when that root is a real project (has pipe_project.json).
+    """
+    root = _resolve_project_root(explicit_project_dir)
+    try:
+        is_project = os.path.exists(os.path.join(root, "pipe_project.json"))
+        if explicit_project_dir:
+            if os.path.isdir(root):
+                attach_file_logger(root)
+        elif is_project and _LOG_FILE_PATH is None:
+            attach_file_logger(root)
+    except Exception:
+        pass  # logging must never break the pipeline
+    return root
+
+
 def attach_file_logger(target_dir: Optional[str] = None) -> str:
     """
     Explicitly attaches a FileHandler pointing to pipe.log inside the target project directory.
     """
     global _LOG_FILE_PATH
 
-    project_root = find_project_root(target_dir)
+    project_root = _resolve_project_root(target_dir)
+    os.makedirs(project_root, exist_ok=True)
     log_file_path = os.path.join(project_root, "pipe.log")
 
     if _LOG_FILE_PATH == log_file_path:

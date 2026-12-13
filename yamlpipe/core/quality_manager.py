@@ -5,8 +5,8 @@ from pyspark.sql import functions as F
 from pyspark.sql.functions import expr, col, when, broadcast
 from pyspark.storagelevel import StorageLevel
 
-from yamlpipe.yamlpipe.registry.schema_checks_registry import SchemaQualityRegistry
-from yamlpipe.yamlpipe.core.monitor_manager import MonitorManager
+from yamlpipe.registry.schema_checks_registry import SchemaQualityRegistry
+from yamlpipe.core.monitor_manager import MonitorManager
 from yamlpipe.utility.helper import Helper
 from yamlpipe.utility.logger import get_logger
 

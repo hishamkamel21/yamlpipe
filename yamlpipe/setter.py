@@ -17,7 +17,8 @@ def set_project(project_dir: str = ".") -> str:
     pipe.log, and .gitignore file inside the target project directory.
     """
     try:
-        target_dir = find_project_root(project_dir)
+        target_dir = os.path.abspath(project_dir)
+        os.makedirs(target_dir, exist_ok=True)
 
         # 1. Attach file logger directly to target_dir BEFORE creating files or logging
         attach_file_logger(target_dir)
