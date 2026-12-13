@@ -26,7 +26,7 @@ def find_project_root(explicit_project_dir: Optional[str] = None) -> str:
             if os.path.isabs(explicit_project_dir)
             else os.path.abspath(os.path.join(cwd, explicit_project_dir))
         )
-        if os.path.exists(os.path.join(resolved_path, "project.yml")):
+        if os.path.exists(os.path.join(resolved_path, "pipe_project.json")):
             return resolved_path
         if os.path.exists(resolved_path):
             return resolved_path
@@ -34,7 +34,7 @@ def find_project_root(explicit_project_dir: Optional[str] = None) -> str:
     # 2. Search CWD and upward in directory hierarchy
     current_dir = cwd
     while True:
-        candidate_config = os.path.join(current_dir, "project.yml")
+        candidate_config = os.path.join(current_dir, "pipe_project.json")
         if os.path.exists(candidate_config):
             return current_dir
 
@@ -51,7 +51,7 @@ def find_project_root(explicit_project_dir: Optional[str] = None) -> str:
             if os.path.isdir(os.path.join(cwd, d)) and not d.startswith((".", "_"))
         ]
         projects_found = [
-            d for d in subdirs if os.path.exists(os.path.join(d, "project.yml"))
+            d for d in subdirs if os.path.exists(os.path.join(d, "pipe_project.json"))
         ]
 
         if len(projects_found) == 1:

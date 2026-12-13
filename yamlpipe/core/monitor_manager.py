@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import List, Dict, Any, Optional, Set
 from pyspark.sql import DataFrame
 from pyspark.sql import functions as F
@@ -21,9 +22,9 @@ class MonitorManager:
 
     @classmethod
     def generate_metrics(
-        cls, 
-        df: DataFrame, 
-        table_name: str, 
+        cls,
+        df: DataFrame,
+        table_name: str,
         flags: List[dict],
         check_summary: Dict[str, bool],
         batch_id=None,
@@ -31,7 +32,9 @@ class MonitorManager:
     ) -> Dict[str, DataFrame]:
         try:
             batch_id_val = batch_id if batch_id else None
-            results = {}
+            created_at_val = datetime.now()
+            creation_date_val = created_at_val.date()
+            results: Dict[str, DataFrame] = {}
 
             schema_checks = check_summary.get("schema_checks_exist", False)
             column_checks = check_summary.get("columns_checks_exist", False)
@@ -41,17 +44,17 @@ class MonitorManager:
 
             if schema_checks and "schema_monitor" in df.columns:
                 results["schema_summary"] = cls._build_schema_summary(
-                    df, table_name, batch_id_val
+                    df, table_name, batch_id_val, created_at_val, creation_date_val
                 )
                 results["schema_monitor_details"] = cls._build_schema_details_metrics(
-                    df, table_name, batch_id_val
+                    df, table_name, batch_id_val, created_at_val, creation_date_val
                 )
 
             if not requires_data_scan:
                 return results
 
             data_summary_df = cls._build_data_monitor_summary(
-                df, table_name, flags, batch_id_val
+                df, table_name, flags, batch_id_val, created_at_val, creation_date_val
             )
             results["data_monitor_summary"] = data_summary_df
 
@@ -64,12 +67,28 @@ class MonitorManager:
                 exploded_errors, exploded_warnings = cls._prepare_exploded_issue_streams(df)
 
                 results["per_column_metrics"] = cls._build_per_column_metrics(
-                    table_name, data_summary_df, exploded_errors, exploded_warnings, rules_regex_pattern, batch_id_val
+                    table_name,
+                    data_summary_df,
+                    exploded_errors,
+                    exploded_warnings,
+                    rules_regex_pattern,
+                    batch_id_val,
+                    created_at_val,
+                    creation_date_val
                 )
 
-            if table_checks or column_checks:
+            if table_checks or column_checks or cls._has_non_freshness_flags(flags):
                 results["per_error_type_metrics"] = cls._build_by_error_type_metrics(
-                    df, table_name, flags, data_summary_df, exploded_errors, exploded_warnings, rules_regex_pattern, batch_id_val
+                    df,
+                    table_name,
+                    flags,
+                    data_summary_df,
+                    exploded_errors,
+                    exploded_warnings,
+                    rules_regex_pattern,
+                    batch_id_val,
+                    created_at_val,
+                    creation_date_val
                 )
 
             return results
@@ -82,13 +101,20 @@ class MonitorManager:
         return len(flags) > 0
 
     @staticmethod
+    def _has_non_freshness_flags(flags: List[dict]) -> bool:
+        return any(not f.get("is_freshness", False) for f in flags)
+
+    @staticmethod
     def _build_schema_summary(
-        df: DataFrame, table_name: str, batch_id_val=None
+        df: DataFrame,
+        table_name: str,
+        batch_id_val=None,
+        created_at_val: Optional[datetime] = None,
+        creation_date_val=None
     ) -> DataFrame:
-        """
-        Builds the high-level schema compliance summary metric.
-        Includes batch_id, created_at, creation_date, and table metadata.
-        """
+        ts_val = created_at_val or datetime.now()
+        dt_val = creation_date_val or ts_val.date()
+
         return (
             df.limit(1)
             .select(
@@ -99,19 +125,22 @@ class MonitorManager:
                 F.size(F.col("schema_monitor.type_mismatch")).alias("type_mismatch_count"),
                 F.size(F.col("schema_monitor.no_duplicate_columns.columns")).alias("duplicate_columns_count"),
                 F.size(F.col("schema_monitor.forbidden_exist")).alias("forbidden_exist_count"),
-                F.current_timestamp().alias("created_at"),
-                F.current_date().alias("creation_date")
+                F.lit(ts_val).cast("timestamp").alias("created_at"),
+                F.lit(dt_val).cast("date").alias("creation_date")
             )
         )
 
     @staticmethod
     def _build_schema_details_metrics(
-        df: DataFrame, table_name: str, batch_id_val=None
+        df: DataFrame,
+        table_name: str,
+        batch_id_val=None,
+        created_at_val: Optional[datetime] = None,
+        creation_date_val=None
     ) -> DataFrame:
-        """
-        Builds itemized breakdown of missing, mismatch, duplicate, and forbidden columns.
-        Includes created_at and creation_date metadata columns.
-        """
+        ts_val = created_at_val or datetime.now()
+        dt_val = creation_date_val or ts_val.date()
+
         req_missing_df = df.limit(1).select(
             F.explode_outer(F.col("schema_monitor.required_missing")).alias("col_name")
         ).select(
@@ -121,8 +150,8 @@ class MonitorManager:
             F.col("col_name").alias("column_name"),
             F.lit(None).cast("string").alias("expected_type"),
             F.lit(None).cast("string").alias("actual_type"),
-            F.current_timestamp().alias("created_at"),
-            F.current_date().alias("creation_date")
+            F.lit(ts_val).cast("timestamp").alias("created_at"),
+            F.lit(dt_val).cast("date").alias("creation_date")
         ).filter(F.col("column_name").isNotNull())
 
         mismatched_df = df.limit(1).select(
@@ -134,8 +163,8 @@ class MonitorManager:
             F.col("mismatched.column").alias("column_name"),
             F.col("mismatched.expected_type").alias("expected_type"),
             F.col("mismatched.actual_type").alias("actual_type"),
-            F.current_timestamp().alias("created_at"),
-            F.current_date().alias("creation_date")
+            F.lit(ts_val).cast("timestamp").alias("created_at"),
+            F.lit(dt_val).cast("date").alias("creation_date")
         ).filter(F.col("column_name").isNotNull())
 
         duplicates_df = df.limit(1).select(
@@ -147,8 +176,8 @@ class MonitorManager:
             F.col("col_name").alias("column_name"),
             F.lit(None).cast("string").alias("expected_type"),
             F.lit(None).cast("string").alias("actual_type"),
-            F.current_timestamp().alias("created_at"),
-            F.current_date().alias("creation_date")
+            F.lit(ts_val).cast("timestamp").alias("created_at"),
+            F.lit(dt_val).cast("date").alias("creation_date")
         ).filter(F.col("column_name").isNotNull())
 
         forbidden_df = df.limit(1).select(
@@ -160,34 +189,38 @@ class MonitorManager:
             F.col("col_name").alias("column_name"),
             F.lit(None).cast("string").alias("expected_type"),
             F.lit(None).cast("string").alias("actual_type"),
-            F.current_timestamp().alias("created_at"),
-            F.current_date().alias("creation_date")
+            F.lit(ts_val).cast("timestamp").alias("created_at"),
+            F.lit(dt_val).cast("date").alias("creation_date")
         ).filter(F.col("column_name").isNotNull())
 
         return req_missing_df.union(mismatched_df).union(duplicates_df).union(forbidden_df)
 
     @classmethod
     def _build_data_monitor_summary(
-        cls, df: DataFrame, table_name: str, flags: List[dict], batch_id_val=None
+        cls,
+        df: DataFrame,
+        table_name: str,
+        flags: List[dict],
+        batch_id_val=None,
+        created_at_val: Optional[datetime] = None,
+        creation_date_val=None
     ) -> DataFrame:
+        ts_val = created_at_val or datetime.now()
+        dt_val = creation_date_val or ts_val.date()
+
+        freshness_flag = next((f for f in flags if f.get("is_freshness", False)), None)
+        freshness_col_name = freshness_flag["flag_name"] if freshness_flag else None
+
         agg_exprs = [
             F.count("*").alias("total_rows"),
             F.sum(F.when(F.size(F.col("Errors")) > 0, 1).otherwise(0)).alias("rows_with_errors"),
             F.sum(F.when(F.size(F.col("Warnings")) > 0, 1).otherwise(0)).alias("rows_with_warnings"),
         ]
 
-        for f in flags:
-            flag_name = f["flag_name"]
-            is_freshness = f.get("is_freshness", False)
-
-            if is_freshness:
-                agg_exprs.append(
-                    F.max(F.col(flag_name)).alias(f"flag_{flag_name}_value")
-                )
-            else:
-                agg_exprs.append(
-                    F.sum(F.when(F.coalesce(F.col(flag_name), F.lit(0)) != 0, 1).otherwise(0)).alias(f"flag_{flag_name}_count")
-                )
+        if freshness_col_name and freshness_col_name in df.columns:
+            agg_exprs.append(F.max(F.col(freshness_col_name)).alias("freshness_lag"))
+        else:
+            agg_exprs.append(F.lit(None).cast("double").alias("freshness_lag"))
 
         summary_df = df.agg(*agg_exprs)
 
@@ -201,36 +234,32 @@ class MonitorManager:
         for cond in invalid_conditions[1:]:
             invalid_expr = invalid_expr | cond
 
-        invalid_rows_df = df.filter(invalid_expr).agg(F.count("*").alias("invalid_rows"))
+        invalid_rows_df = df.filter(invalid_expr).agg(F.count("*").alias("_invalid_rows_tmp"))
 
-        dynamic_flag_cols = [
-            F.col(f"flag_{f['flag_name']}_value") if f.get("is_freshness", False) else F.col(f"flag_{f['flag_name']}_count")
-            for f in flags
-        ]
-
-        base_cols = [
-            F.lit(batch_id_val).alias("batch_id"),
-            F.lit(table_name).alias("table"),
-            F.col("total_rows"),
-            F.col("valid_rows"),
-            F.col("invalid_rows"),
-            F.col("valid_rate"),
-            F.col("rows_with_errors"),
-            F.col("rows_with_warnings")
-        ]
-
-        meta_cols = [
-            F.current_timestamp().alias("created_at"),
-            F.current_date().alias("creation_date")
-        ]
+        denom_expr = F.when(F.col("total_rows") == 0, 1).otherwise(F.col("total_rows"))
 
         return (
             summary_df.crossJoin(invalid_rows_df)
-            .withColumn("valid_rows", F.col("total_rows") - F.col("invalid_rows"))
-            .withColumn("valid_rate", F.round((F.col("valid_rows") / F.when(F.col("total_rows") == 0, 1).otherwise(F.col("total_rows"))) * 100, 2))
-            .select(*(base_cols + dynamic_flag_cols + meta_cols))
+            .withColumn("valid_rows", F.col("total_rows") - F.col("_invalid_rows_tmp"))
+            .withColumn("valid_rate", F.round((F.col("valid_rows") / denom_expr) * 100, 2))
+            .withColumn("error_rate", F.round((F.col("rows_with_errors") / denom_expr) * 100, 2))
+            .withColumn("warn_rate", F.round((F.col("rows_with_warnings") / denom_expr) * 100, 2))
+            .select(
+                F.lit(batch_id_val).alias("batch_id"),
+                F.lit(table_name).alias("table"),
+                F.col("total_rows"),
+                F.col("valid_rows"),
+                F.col("valid_rate"),
+                F.col("rows_with_errors"),
+                F.col("rows_with_warnings"),
+                F.col("error_rate"),
+                F.col("warn_rate"),
+                F.col("freshness_lag"),
+                F.lit(ts_val).cast("timestamp").alias("created_at"),
+                F.lit(dt_val).cast("date").alias("creation_date")
+            )
         )
-
+    
     @staticmethod
     def _prepare_exploded_issue_streams(df: DataFrame):
         filtered_errors = df.filter(F.coalesce(F.size(F.col("Errors")), F.lit(0)) > 0)
@@ -248,14 +277,19 @@ class MonitorManager:
 
     @classmethod
     def _build_per_column_metrics(
-        cls, 
-        table_name: str, 
+        cls,
+        table_name: str,
         data_summary_df: DataFrame,
         exploded_errors: Optional[DataFrame],
         exploded_warnings: Optional[DataFrame],
         rules_regex_pattern: str,
-        batch_id_val=None, 
+        batch_id_val=None,
+        created_at_val: Optional[datetime] = None,
+        creation_date_val=None
     ) -> DataFrame:
+        ts_val = created_at_val or datetime.now()
+        dt_val = creation_date_val or ts_val.date()
+
         streams = []
         if exploded_errors is not None:
             streams.append(exploded_errors)
@@ -263,7 +297,11 @@ class MonitorManager:
             streams.append(exploded_warnings)
 
         if not streams:
-            empty_schema = "batch_id string, table string, column string, error_type string, severity string, error_count long, error_rate double, created_at timestamp, creation_date date"
+            empty_schema = (
+                "batch_id string, table string, column string, error_type string, "
+                "severity string, error_count long, error_rate double, "
+                "created_at timestamp, creation_date date"
+            )
             return data_summary_df.sparkSession.createDataFrame([], empty_schema)
 
         combined_column_rules = streams[0]
@@ -292,30 +330,35 @@ class MonitorManager:
                 F.col("severity"),
                 F.col("error_count"),
                 F.col("error_rate"),
-                F.current_timestamp().alias("created_at"),
-                F.current_date().alias("creation_date")
+                F.lit(ts_val).cast("timestamp").alias("created_at"),
+                F.lit(dt_val).cast("date").alias("creation_date")
             )
         )
 
     @classmethod
     def _build_by_error_type_metrics(
-        cls, 
-        df: DataFrame, 
-        table_name: str, 
+        cls,
+        df: DataFrame,
+        table_name: str,
         flags: List[dict],
         data_summary_df: DataFrame,
         exploded_errors: Optional[DataFrame],
         exploded_warnings: Optional[DataFrame],
         rules_regex_pattern: str,
-        batch_id_val=None, 
+        batch_id_val=None,
+        created_at_val: Optional[datetime] = None,
+        creation_date_val=None
     ) -> DataFrame:
+        ts_val = created_at_val or datetime.now()
+        dt_val = creation_date_val or ts_val.date()
+
         streams = []
 
         if exploded_errors is not None:
             extracted_err = exploded_errors.withColumn(
                 "extracted_type", F.regexp_extract(F.col("raw_rule"), rules_regex_pattern, 2)
             ).withColumn(
-                "error_type", 
+                "error_type",
                 F.when(F.col("extracted_type") != "", F.col("extracted_type"))
                 .otherwise(F.element_at(F.split(F.col("raw_rule"), "_"), -1))
             )
@@ -323,7 +366,7 @@ class MonitorManager:
             streams.append(
                 extracted_err.select(
                     F.col("error_type"),
-                    F.lit("COLUMN_ERROR").alias("impact_category")
+                    F.lit("column").alias("check_level")
                 )
             )
 
@@ -331,7 +374,7 @@ class MonitorManager:
             extracted_warn = exploded_warnings.withColumn(
                 "extracted_type", F.regexp_extract(F.col("raw_rule"), rules_regex_pattern, 2)
             ).withColumn(
-                "error_type", 
+                "error_type",
                 F.when(F.col("extracted_type") != "", F.col("extracted_type"))
                 .otherwise(F.element_at(F.split(F.col("raw_rule"), "_"), -1))
             )
@@ -339,7 +382,7 @@ class MonitorManager:
             streams.append(
                 extracted_warn.select(
                     F.col("error_type"),
-                    F.lit("COLUMN_WARN").alias("impact_category")
+                    F.lit("column").alias("check_level")
                 )
             )
 
@@ -348,19 +391,25 @@ class MonitorManager:
                 continue
 
             flag_name = f["flag_name"]
+            flag_error_type = f.get("error_type") or f.get("check_type") or flag_name
+
             flag_df = df.filter(F.coalesce(F.col(flag_name), F.lit(0)) != 0).select(
-                F.lit(f"{flag_name.upper()}_FLAG").alias("error_type"),
-                F.lit("TABLE_FLAG").alias("impact_category")
+                F.lit(flag_error_type).alias("error_type"),
+                F.lit("table").alias("check_level")
             )
             streams.append(flag_df)
 
         if not streams:
-            empty_schema = "error_type string, impact_category string"
-            all_issues_df = df.sparkSession.createDataFrame([], empty_schema)
-        else:
-            all_issues_df = streams[0]
-            for s in streams[1:]:
-                all_issues_df = all_issues_df.union(s)
+            empty_schema = (
+                "batch_id string, table string, error_type string, check_level string, "
+                "number_of_violations long, error_rate double, "
+                "created_at timestamp, creation_date date"
+            )
+            return df.sparkSession.createDataFrame([], empty_schema)
+
+        all_issues_df = streams[0]
+        for s in streams[1:]:
+            all_issues_df = all_issues_df.union(s)
 
         denom_df = data_summary_df.select(
             F.when(F.col("total_rows") == 0, 1).otherwise(F.col("total_rows")).alias("total_rows_denom")
@@ -368,21 +417,21 @@ class MonitorManager:
 
         return (
             all_issues_df
-            .groupBy("error_type", "impact_category")
+            .groupBy("error_type", "check_level")
             .agg(F.count("*").alias("number_of_violations"))
             .crossJoin(denom_df)
             .withColumn(
-                "error_rate", 
+                "error_rate",
                 F.round((F.col("number_of_violations") / F.col("total_rows_denom")) * 100, 2)
             )
             .select(
                 F.lit(batch_id_val).alias("batch_id"),
                 F.lit(table_name).alias("table"),
                 F.col("error_type"),
-                F.col("impact_category"),
+                F.col("check_level"),
                 F.col("number_of_violations"),
                 F.col("error_rate"),
-                F.current_timestamp().alias("created_at"),
-                F.current_date().alias("creation_date")
+                F.lit(ts_val).cast("timestamp").alias("created_at"),
+                F.lit(dt_val).cast("date").alias("creation_date")
             )
         )
