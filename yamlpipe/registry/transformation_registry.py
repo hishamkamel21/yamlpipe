@@ -25,6 +25,8 @@ class TransformationRegistry:
             return cls._handle_column_expr(rule_cfg)
         elif "rename" in rule_cfg:
             return cls._handle_rename(rule_cfg)
+        elif "filter" in rule_cfg:
+            return cls._handle_filter(rule_cfg)
         else:
             return [rule_cfg]
 
@@ -37,7 +39,7 @@ class TransformationRegistry:
         if single_column and not has_multi_col:
             col_name = str(single_column).strip()
             raw_params = rule_cfg.get("params", {})
-            
+
             resolved_params = TemplateResolver.resolve_placeholders(raw_params, col_name) if isinstance(raw_params, dict) else raw_params
 
             try:
@@ -125,4 +127,10 @@ class TransformationRegistry:
     def _handle_rename(cls, rule_cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
         return [{
             "rename": rule_cfg.get("rename", {})
+        }]
+
+    @classmethod
+    def _handle_filter(cls, rule_cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
+        return [{
+            "filter": rule_cfg.get("filter")
         }]

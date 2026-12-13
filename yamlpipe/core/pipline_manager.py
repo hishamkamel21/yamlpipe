@@ -17,6 +17,7 @@ class PipelineManager:
         df: DataFrame,
         selector: str,
         project_dir: Optional[str] = None,
+        batch_id: Any = None,
         **kwargs: Any
     ) -> Union[DataFrame, Tuple[Any, ...]]:
         """

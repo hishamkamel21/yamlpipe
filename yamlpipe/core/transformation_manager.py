@@ -4,7 +4,7 @@ from typing import Dict, Any, List, Set, Tuple, Optional
 from pyspark.sql import DataFrame
 import pyspark.sql.functions as F
 
-from yamlpipe.utility.helper import Helper 
+from yamlpipe.utility.helper import Helper
 from yamlpipe.utility.logger import get_logger
 
 
@@ -14,7 +14,7 @@ logger = get_logger("[ TransformationManager ]")
 def apply_transformations(parsed_config: Dict[str, Any], df: DataFrame) -> DataFrame:
     """
     Direct functional entry point for users to run pipeline transformations.
-    
+
     :param parsed_config: Dictionary containing pipeline specs and parsed stages.
     :param df: Input PySpark DataFrame.
     :return: Transformed PySpark DataFrame.
@@ -39,13 +39,13 @@ class TransformationManager:
         self.parsed_config = parsed_config
         self.df = df
         self.spark = df.sparkSession
-        
+
         self.main_alias: str = parsed_config.get("alias") or "c"
         self.has_main_been_aliased: bool = False
-        
+
         registered_list = parsed_config.get("registered_aliases", [self.main_alias])
         self.registered_aliases: Set[str] = set(registered_list)
-        
+
         raw_table = parsed_config.get("table", "unknown_table")
         self.table_name: str = re.sub(r"[^a-zA-Z0-9_]", "_", Helper.parse_table_name(raw_table))
 
@@ -86,6 +86,90 @@ class TransformationManager:
         logger.info(f"Successfully applied transformations for '{self.table_name}'.")
         return current_df
 
+    def _split_sql_expressions(self, sql_str: str) -> List[str]:
+        """Splits a multi-expression SQL string on commas outside parentheses and CASE...END blocks."""
+        expressions: List[str] = []
+        buf: List[str] = []
+        paren_depth = 0
+        case_depth = 0
+        quote_char: Optional[str] = None
+        i = 0
+        n = len(sql_str)
+
+        while i < n:
+            ch = sql_str[i]
+
+            if quote_char:
+                buf.append(ch)
+                if ch == "\\" and i + 1 < n:
+                    i += 1
+                    buf.append(sql_str[i])
+                elif ch == quote_char:
+                    if i + 1 < n and sql_str[i + 1] == quote_char:
+                        i += 1
+                        buf.append(sql_str[i])
+                    else:
+                        quote_char = None
+                i += 1
+                continue
+
+            if ch in ("'", '"', "`"):
+                quote_char = ch
+                buf.append(ch)
+                i += 1
+                continue
+
+            if ch == "(":
+                paren_depth += 1
+                buf.append(ch)
+                i += 1
+                continue
+
+            if ch == ")":
+                paren_depth = max(0, paren_depth - 1)
+                buf.append(ch)
+                i += 1
+                continue
+
+            if ch.isalpha() or ch == "_":
+                start = i
+                while i < n and (sql_str[i].isalnum() or sql_str[i] == "_"):
+                    i += 1
+                word = sql_str[start:i]
+                lower_word = word.lower()
+
+                prev_ch = sql_str[start - 1] if start > 0 else ""
+                next_ch = sql_str[i] if i < n else ""
+                is_word_boundary = (not prev_ch or not (prev_ch.isalnum() or prev_ch == "_")) and (
+                    not next_ch or not (next_ch.isalnum() or next_ch == "_")
+                )
+
+                if is_word_boundary:
+                    if lower_word == "case":
+                        case_depth += 1
+                    elif lower_word == "end" and case_depth > 0:
+                        case_depth -= 1
+
+                buf.append(word)
+                continue
+
+            if ch == "," and paren_depth == 0 and case_depth == 0:
+                part = "".join(buf).strip()
+                if part:
+                    expressions.append(part)
+                buf = []
+                i += 1
+                continue
+
+            buf.append(ch)
+            i += 1
+
+        tail = "".join(buf).strip()
+        if tail:
+            expressions.append(tail)
+
+        return expressions
+
     def _apply_rules(self, df: DataFrame, rules_meta: List[Dict[str, Any]]) -> DataFrame:
         if not isinstance(rules_meta, list):
             logger.warning(f"Expected rules data to be a list, got {type(rules_meta).__name__}")
@@ -110,51 +194,41 @@ class TransformationManager:
                         cleaned_new = str(new_col).strip().replace("`", "").replace('"', '')
                         df = df.withColumnRenamed(cleaned_old, cleaned_new)
 
+            elif "filter" in rule:
+                filter_cfg = rule["filter"]
+                if isinstance(filter_cfg, str):
+                    cond_str = self._sanitize_expression_quotes(filter_cfg.strip())
+                    if cond_str:
+                        df = df.filter(F.expr(cond_str))
+                elif isinstance(filter_cfg, list):
+                    for cond in filter_cfg:
+                        if cond is not None:
+                            cond_str = self._sanitize_expression_quotes(str(cond).strip())
+                            if cond_str:
+                                df = df.filter(F.expr(cond_str))
+
             elif "run" in rule:
                 run_expr = str(rule["run"]).strip()
                 if run_expr:
                     sanitized_run_expr = self._sanitize_expression_quotes(run_expr)
+                    expressions = self._split_sql_expressions(sanitized_run_expr)
 
-                    raw_lines = [
-                        line.strip().rstrip(",")
-                        for line in sanitized_run_expr.splitlines()
-                        if line.strip()
-                    ]
-
-                    if raw_lines:
-                        full_expr_str = " , ".join(raw_lines)
-                        expressions = [
-                            e.strip() 
-                            for e in re.split(r',\s*(?![^()]*\))', full_expr_str) 
-                            if e.strip()
-                        ]
-
-                        for expr in expressions:
-                            match = re.search(r'^(.*?)\s+as\s+(.*)$', expr, re.IGNORECASE)
-                            if match:
-                                expr_body = match.group(1).strip()
-                                alias_name = match.group(2).strip().replace("`", "").replace('"', '')
-                                df = df.withColumn(alias_name, F.expr(expr_body))
-                            else:
-                                df = df.selectExpr("*", expr)
+                    for expr in expressions:
+                        match = re.search(r'^(.*?)\s+as\s+([`"]?[a-zA-Z0-9_]+[`"]?)\s*$', expr, re.IGNORECASE | re.DOTALL)
+                        if match:
+                            expr_body = match.group(1).strip()
+                            alias_name = match.group(2).strip().replace("`", "").replace('"', '')
+                            df = df.withColumn(alias_name, F.expr(expr_body))
+                        else:
+                            df = df.selectExpr("*", expr)
 
             elif "select" in rule:
                 select_cfg = rule["select"]
 
                 if isinstance(select_cfg, str):
                     sanitized_expr = self._sanitize_expression_quotes(select_cfg.strip())
-                    raw_lines = [
-                        line.strip().rstrip(",")
-                        for line in sanitized_expr.splitlines()
-                        if line.strip()
-                    ]
-                    if raw_lines:
-                        full_expr_str = " , ".join(raw_lines)
-                        expr_list = [
-                            e.strip() 
-                            for e in re.split(r',\s*(?![^()]*\))', full_expr_str) 
-                            if e.strip()
-                        ]
+                    expr_list = self._split_sql_expressions(sanitized_expr)
+                    if expr_list:
                         df = df.selectExpr(*expr_list)
 
                 elif isinstance(select_cfg, list):
@@ -164,9 +238,9 @@ class TransformationManager:
         return df
 
     def _apply_joins(
-        self, 
-        main_df: DataFrame, 
-        joins_config: List[Dict[str, Any]], 
+        self,
+        main_df: DataFrame,
+        joins_config: List[Dict[str, Any]],
         joined_dfs: Dict[str, DataFrame]
     ) -> Tuple[DataFrame, Dict[str, DataFrame]]:
         if not isinstance(joins_config, list):
@@ -196,10 +270,8 @@ class TransformationManager:
                     right_df = right_df.select(*[F.col(f"`{c}`") for c in select_cols])
                 elif isinstance(select_cols, str):
                     sanitized_select = self._sanitize_expression_quotes(select_cols.strip())
-                    raw_lines = [line.strip().rstrip(",") for line in sanitized_select.splitlines() if line.strip()]
-                    if raw_lines:
-                        full_expr_str = " , ".join(raw_lines)
-                        expr_list = [e.strip() for e in re.split(r',\s*(?![^()]*\))', full_expr_str) if e.strip()]
+                    expr_list = self._split_sql_expressions(sanitized_select)
+                    if expr_list:
                         right_df = right_df.selectExpr(*expr_list)
 
             if filter_cond:

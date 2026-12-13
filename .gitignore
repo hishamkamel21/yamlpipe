@@ -6,3 +6,5 @@ __pycache__/
 venv 
 
 yamlpipe.egg*
+
+test.yml

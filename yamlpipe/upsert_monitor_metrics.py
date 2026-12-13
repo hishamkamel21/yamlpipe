@@ -15,6 +15,11 @@ METRIC_KEYS: List[str] = [
     "schema_monitor_details",
 ]
 
+DEFAULT_MERGE_KEYS_BY_METRIC: Dict[str, List[str]] = {
+    "per_column": ["batch_id", "table", "column", "error_type", "severity"],
+    "per_error_type": ["batch_id", "column", "error_type"],
+}
+
 
 def build_metrics_mapping(
     data_summary: Optional[DataFrame] = None,
@@ -79,6 +84,13 @@ def _save_pipe_project_atomic(project_json_path: str, project_data: Dict[str, ob
         raise
 
 
+def _resolve_merge_keys(metric_key: str, default_merge_keys: List[str]) -> List[str]:
+    """Resolves merge keys per metric, keeping data_summary on default_merge_keys."""
+    if metric_key == "data_summary":
+        return default_merge_keys
+    return DEFAULT_MERGE_KEYS_BY_METRIC.get(metric_key, default_merge_keys)
+
+
 def _merge_delta_table(
     spark: SparkSession,
     df: DataFrame,
@@ -110,7 +122,7 @@ def _merge_delta_table(
     )
 
 
-def write_and_merge_monitor_metrics(
+def upsert_monitor_metrics(
     catalog: str,
     schema: str,
     data_summary: Optional[DataFrame] = None,
@@ -134,13 +146,24 @@ def write_and_merge_monitor_metrics(
     if mapping_dict is not None:
         if not isinstance(mapping_dict, dict):
             raise TypeError(f"'mapping_dict' must be a dict or None, got {type(mapping_dict).__name__}.")
-        for key, df_val in mapping_dict.items():
-            if key not in METRIC_KEYS:
-                raise KeyError(f"Unsupported metric key '{key}' in mapping_dict. Allowed keys: {METRIC_KEYS}")
+
+        seen_normalized_keys: Dict[str, str] = {}
+        for raw_key, df_val in mapping_dict.items():
+            normalized_key = str(raw_key).strip().lower()
+            if normalized_key in seen_normalized_keys:
+                raise ValueError(
+                    f"Duplicate metric key '{raw_key}' (conflicts with '{seen_normalized_keys[normalized_key]}') in mapping_dict."
+                )
+            seen_normalized_keys[normalized_key] = str(raw_key)
+
+            if normalized_key not in METRIC_KEYS:
+                raise KeyError(
+                    f"Unsupported metric key '{raw_key}' in mapping_dict. Allowed keys: {METRIC_KEYS}"
+                )
             if df_val is not None:
                 if not isinstance(df_val, DataFrame):
-                    raise TypeError(f"Metric '{key}' must be a DataFrame, got {type(df_val).__name__}.")
-                metrics_to_process[key] = df_val
+                    raise TypeError(f"Metric '{raw_key}' must be a DataFrame, got {type(df_val).__name__}.")
+                metrics_to_process[normalized_key] = df_val
 
     explicit_args = {
         "data_summary": data_summary,
@@ -178,8 +201,10 @@ def write_and_merge_monitor_metrics(
             monitor_metrics_cfg[metric_key] = full_table_name
             project_updated = True
 
+        metric_merge_keys = _resolve_merge_keys(metric_key, effective_merge_keys)
+
         if spark.catalog.tableExists(full_table_name):
-            _merge_delta_table(spark, metric_df, full_table_name, effective_merge_keys)
+            _merge_delta_table(spark, metric_df, full_table_name, metric_merge_keys)
         else:
             metric_df.write.format("delta").mode("overwrite").saveAsTable(full_table_name)
 

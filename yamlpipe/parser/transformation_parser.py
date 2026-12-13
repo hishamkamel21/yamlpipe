@@ -67,7 +67,7 @@ class TransformationParser:
                 if "join" in item or "joins" in item:
                     flush_rules_buffer()
                     raw_join_data = item.get("join") if "join" in item else item.get("joins")
-                    
+
                     parsed_joins = []
                     if isinstance(raw_join_data, dict):
                         parsed_join = cls._parse_join(cls._sanitize_dict(raw_join_data))
