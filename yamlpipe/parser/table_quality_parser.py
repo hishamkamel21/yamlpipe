@@ -50,6 +50,7 @@ class TableQualityParser:
                     expr, on_split_keep, is_freshness = TableQualityRegistry.build_duplicate_expr(check)
                     parsed_checks.append({
                         "expr": expr,
+                        "flag_type": "duplicate",
                         "on_split_keep": on_split_keep,
                         "is_freshness": is_freshness
                     })
@@ -60,7 +61,7 @@ class TableQualityParser:
                     logger.debug(f"Generated temp view name '{ref_view}' for check type '{check_type}'")
 
                     ref_meta = check.get("ref") if isinstance(check.get("ref"), dict) else check
-                    
+
                     table_cfg = ref_meta.get("table") or ref_meta.get("lookup_table")
                     path_source = ref_meta.get("path") or ref_meta.get("lookup_path")
 
@@ -94,12 +95,14 @@ class TableQualityParser:
                         result = TableQualityRegistry.build_foreign_key_expr(check, ref_view, contain_select=has_select)
 
                     if isinstance(result, dict):
+                        result.setdefault("flag_type", check_type)
                         need_join_checks.append(result)
                         logger.debug(f"Registered {check_type.upper()} check into 'need_join_checks'.")
                     else:
                         expr, on_split_keep, is_freshness = result
                         parsed_checks.append({
                             "expr": expr,
+                            "flag_type": check_type,
                             "on_split_keep": on_split_keep,
                             "is_freshness": is_freshness
                         })
@@ -109,6 +112,7 @@ class TableQualityParser:
                     expr, on_split_keep, is_freshness = TableQualityRegistry.build_freshness_expr(check)
                     parsed_checks.append({
                         "expr": expr,
+                        "flag_type": "freshness",
                         "on_split_keep": on_split_keep,
                         "is_freshness": is_freshness
                     })

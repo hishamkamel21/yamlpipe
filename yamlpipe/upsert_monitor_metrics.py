@@ -17,7 +17,7 @@ METRIC_KEYS: List[str] = [
 
 DEFAULT_MERGE_KEYS_BY_METRIC: Dict[str, List[str]] = {
     "per_column": ["batch_id", "table", "column", "error_type", "severity"],
-    "per_error_type": ["batch_id", "column", "error_type"],
+    "per_error_type": ["batch_id", "error_type"],
 }
 
 

@@ -1,6 +1,6 @@
 import json
 import os
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Set, Tuple, Union
 import yaml
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
@@ -12,8 +12,8 @@ logger = get_logger("[ ThresholdManager ]")
 
 
 class ThresholdViolationError(Exception):
-    """Raised in strict mode when one or more thresholds fail.
-    Carries both the formatted message and the structured result dict.
+    """Raised in strict mode when threshold checks fail.
+    Stops pipeline execution while exposing both `message` and `result` (payload).
     """
 
     def __init__(self, message: str, result: Dict[str, Any]):
@@ -24,6 +24,12 @@ class ThresholdViolationError(Exception):
 
 class ThresholdManager:
     """Evaluates batch quality thresholds against configured monitor metric tables."""
+
+    ERROR_TYPE_ALIASES: Dict[str, Set[str]] = {
+        "duplicate": {"duplicate", "duplication", "is_duplicate", "duplicate_error", "duplication_error"},
+        "foreign_key": {"foreign_key", "foriegn_key", "is_foreign_key", "foreign_key_error", "foriegn_key_error"},
+        "lookup": {"lookup", "is_lookup", "lookup_error"},
+    }
 
     @staticmethod
     def _load_json(path: str) -> Dict[str, Any]:
@@ -49,8 +55,10 @@ class ThresholdManager:
         if not table_fqn or not spark.catalog.tableExists(table_fqn):
             return None
         df = spark.table(table_fqn)
+        if "batch_id" not in df.columns:
+            return None
         available_cols = [c for c in cols if c in df.columns]
-        if "batch_id" not in df.columns or not available_cols:
+        if not available_cols:
             return None
         return df.select(*available_cols).filter(F.col("batch_id") == F.lit(current_batch))
 
@@ -61,21 +69,40 @@ class ThresholdManager:
         table_fqn: Optional[str],
         current_batch: Any,
         rules: Dict[str, Any],
-    ) -> Tuple[List[Dict[str, Any]], set]:
+    ) -> Tuple[List[Dict[str, Any]], Set[str]]:
         violations: List[Dict[str, Any]] = []
-        tables_seen = set()
+        tables_seen: Set[str] = set()
 
-        needed_cols = ["batch_id", "table", "error_rate", "valid_rate", "warn_rate", "freshness_lag"]
+        needed_cols = [
+            "batch_id",
+            "table",
+            "total_rows",
+            "valid_rows",
+            "rows_with_errors",
+            "error_rate",
+            "valid_rate",
+            "warn_rate",
+            "freshness_lag",
+        ]
         df = cls._batch_filtered_df(spark, table_fqn or "", current_batch, needed_cols)
         if df is None:
             return violations, tables_seen
 
-        agg_exprs = []
-        has_err_rate = "error_rate" in df.columns and rules.get("error_rate_should_be_less_than") is not None
-        has_valid_rate = "valid_rate" in df.columns and rules.get("valid_rate_should_be_greater_than") is not None
-        has_warn_rate = "warn_rate" in df.columns and rules.get("warn_rate_should_be_less_than") is not None
-        has_freshness = "freshness_lag" in df.columns and rules.get("freshness_lag_should_be_less_than") is not None
+        freshness_limit = rules.get("freshness_lag_should_be_le")
+        if freshness_limit is None:
+            freshness_limit = rules.get("freshness_should_be_le")
 
+        has_err_rate = "error_rate" in df.columns and rules.get("error_rate_should_be_le") is not None
+        has_valid_rate = "valid_rate" in df.columns and rules.get("valid_rate_should_be_ge") is not None
+        has_warn_rate = "warn_rate" in df.columns and rules.get("warn_rate_should_be_le") is not None
+        has_freshness = "freshness_lag" in df.columns and freshness_limit is not None
+
+        has_valid_count_rule = rules.get("valid_count_should_be_ge") is not None
+        has_valid_rows_col = "valid_rows" in df.columns
+        has_fallback_valid_cols = "total_rows" in df.columns and "rows_with_errors" in df.columns
+        has_valid_count = has_valid_count_rule and (has_valid_rows_col or has_fallback_valid_cols)
+
+        agg_exprs = []
         if has_err_rate:
             agg_exprs.append(F.max("error_rate").alias("max_error_rate"))
         if has_valid_rate:
@@ -84,6 +111,16 @@ class ThresholdManager:
             agg_exprs.append(F.max("warn_rate").alias("max_warn_rate"))
         if has_freshness:
             agg_exprs.append(F.max("freshness_lag").alias("max_freshness_lag"))
+        if has_valid_count:
+            valid_count_col = (
+                F.coalesce(F.col("valid_rows"), F.lit(0))
+                if has_valid_rows_col
+                else (F.coalesce(F.col("total_rows"), F.lit(0)) - F.coalesce(F.col("rows_with_errors"), F.lit(0)))
+            )
+            agg_exprs.append(F.min(valid_count_col).alias("min_valid_count"))
+
+        if "table" not in df.columns:
+            return violations, tables_seen
 
         if not agg_exprs:
             for row in df.select("table").distinct().collect():
@@ -97,95 +134,161 @@ class ThresholdManager:
             tables_seen.add(tbl)
 
             if has_err_rate:
-                limit_val = float(rules["error_rate_should_be_less_than"])
+                limit_val = float(rules["error_rate_should_be_le"])
                 actual_val = r["max_error_rate"]
-                if actual_val is not None and float(actual_val) >= limit_val:
+                if actual_val is not None and float(actual_val) > limit_val:
                     violations.append({
                         "table": tbl,
-                        "rule": "error_rate_should_be_less_than",
+                        "rule": "error_rate_should_be_le",
                         "actual": float(actual_val),
-                        "expected": f"< {limit_val}",
+                        "expected": f"<= {limit_val}",
                     })
 
             if has_valid_rate:
-                limit_val = float(rules["valid_rate_should_be_greater_than"])
+                limit_val = float(rules["valid_rate_should_be_ge"])
                 actual_val = r["min_valid_rate"]
-                if actual_val is not None and float(actual_val) <= limit_val:
+                if actual_val is not None and float(actual_val) < limit_val:
                     violations.append({
                         "table": tbl,
-                        "rule": "valid_rate_should_be_greater_than",
+                        "rule": "valid_rate_should_be_ge",
                         "actual": float(actual_val),
-                        "expected": f"> {limit_val}",
+                        "expected": f">= {limit_val}",
+                    })
+
+            if has_valid_count:
+                limit_val = float(rules["valid_count_should_be_ge"])
+                actual_val = r["min_valid_count"]
+                if actual_val is not None and float(actual_val) < limit_val:
+                    violations.append({
+                        "table": tbl,
+                        "rule": "valid_count_should_be_ge",
+                        "actual": float(actual_val),
+                        "expected": f">= {limit_val}",
                     })
 
             if has_warn_rate:
-                limit_val = float(rules["warn_rate_should_be_less_than"])
+                limit_val = float(rules["warn_rate_should_be_le"])
                 actual_val = r["max_warn_rate"]
-                if actual_val is not None and float(actual_val) >= limit_val:
+                if actual_val is not None and float(actual_val) > limit_val:
                     violations.append({
                         "table": tbl,
-                        "rule": "warn_rate_should_be_less_than",
+                        "rule": "warn_rate_should_be_le",
                         "actual": float(actual_val),
-                        "expected": f"< {limit_val}",
+                        "expected": f"<= {limit_val}",
                     })
 
             if has_freshness:
-                limit_val = float(rules["freshness_lag_should_be_less_than"])
+                limit_val = float(freshness_limit)
                 actual_val = r["max_freshness_lag"]
-                if actual_val is not None and float(actual_val) >= limit_val:
+                rule_used = (
+                    "freshness_lag_should_be_le"
+                    if rules.get("freshness_lag_should_be_le") is not None
+                    else "freshness_should_be_le"
+                )
+                if actual_val is not None and float(actual_val) > limit_val:
                     violations.append({
                         "table": tbl,
-                        "rule": "freshness_lag_should_be_less_than",
+                        "rule": rule_used,
                         "actual": float(actual_val),
-                        "expected": f"< {limit_val}",
+                        "expected": f"<= {limit_val}",
                     })
 
         return violations, tables_seen
 
     @classmethod
-    def _evaluate_duplicate_per_table(
+    def _evaluate_error_type_rules(
         cls,
         spark: SparkSession,
         per_error_type_fqn: Optional[str],
         current_batch: Any,
         rules: Dict[str, Any],
-    ) -> Tuple[List[Dict[str, Any]], set]:
-        """Evaluates duplicate_error_count_should_be_less_than per table from per_error_type."""
+    ) -> Tuple[List[Dict[str, Any]], Set[str]]:
+        """Evaluates per-table count and rate (_le) thresholds from per_error_type
+        for duplicate, foreign_key, and lookup error types.
+        """
         violations: List[Dict[str, Any]] = []
-        tables_seen = set()
+        tables_seen: Set[str] = set()
 
-        dup_limit = rules.get("duplicate_error_count_should_be_less_than")
-        if dup_limit is None or not per_error_type_fqn:
+        rule_specs = [
+            (
+                "duplicate",
+                rules.get("duplicate_error_count_should_be_le"),
+                "duplicate_error_count_should_be_le",
+                rules.get("duplicate_error_rate_should_be_le"),
+                "duplicate_error_rate_should_be_le",
+            ),
+            (
+                "foreign_key",
+                rules.get("foreign_key_error_count_should_be_le"),
+                "foreign_key_error_count_should_be_le",
+                rules.get("foreign_key_error_rate_should_be_le"),
+                "foreign_key_error_rate_should_be_le",
+            ),
+            (
+                "lookup",
+                rules.get("lookup_error_count_should_be_le"),
+                "lookup_error_count_should_be_le",
+                rules.get("lookup_error_rate_should_be_le"),
+                "lookup_error_rate_should_be_le",
+            ),
+        ]
+
+        active_specs = [
+            spec for spec in rule_specs
+            if spec[1] is not None or spec[3] is not None
+        ]
+        if not active_specs or not per_error_type_fqn:
             return violations, tables_seen
 
-        needed_cols = ["batch_id", "table", "error_type", "number_of_violations"]
+        needed_cols = ["batch_id", "table", "error_type", "number_of_violations", "error_rate"]
         df = cls._batch_filtered_df(spark, per_error_type_fqn, current_batch, needed_cols)
-        if df is None:
+        if df is None or "table" not in df.columns or "error_type" not in df.columns:
             return violations, tables_seen
 
-        dup_df = df.filter(
-            F.lower(F.col("error_type")).isin("duplication", "duplicate", "duplicate_error", "duplication_error")
-        )
+        has_count_col = "number_of_violations" in df.columns
+        has_rate_col = "error_rate" in df.columns
 
-        per_table_rows = (
-            dup_df.groupBy("table")
-            .agg(F.sum(F.coalesce(F.col("number_of_violations"), F.lit(0))).alias("dup_count"))
-            .collect()
-        )
+        for category, count_limit, count_rule_name, rate_limit, rate_rule_name in active_specs:
+            aliases = sorted(cls.ERROR_TYPE_ALIASES[category])
+            cat_df = df.filter(F.lower(F.trim(F.col("error_type"))).isin(aliases))
 
-        threshold_num = float(dup_limit)
-        for r in per_table_rows:
-            tbl = str(r["table"])
-            tables_seen.add(tbl)
-            actual_dup = float(r["dup_count"] or 0)
-            if actual_dup >= threshold_num:
-                violations.append({
-                    "table": tbl,
-                    "rule": "duplicate_error_count_should_be_less_than",
-                    "actual": actual_dup,
-                    "expected": f"< {threshold_num}",
-                    "detail": "per_error_type (per-table)",
-                })
+            agg_list = []
+            if count_limit is not None and has_count_col:
+                agg_list.append(F.sum(F.coalesce(F.col("number_of_violations"), F.lit(0))).alias("total_count"))
+            if rate_limit is not None and has_rate_col:
+                agg_list.append(F.max(F.coalesce(F.col("error_rate"), F.lit(0.0))).alias("max_rate"))
+
+            if not agg_list:
+                continue
+
+            rows = cat_df.groupBy("table").agg(*agg_list).collect()
+            for r in rows:
+                tbl = str(r["table"])
+                tables_seen.add(tbl)
+
+                if count_limit is not None and has_count_col:
+                    limit_num = float(count_limit)
+                    actual_cnt = float(r["total_count"] or 0)
+                    if actual_cnt > limit_num:
+                        violations.append({
+                            "table": tbl,
+                            "rule": count_rule_name,
+                            "actual": actual_cnt,
+                            "expected": f"<= {limit_num}",
+                            "detail": f"per_error_type ({category} per-table)",
+                        })
+
+                if rate_limit is not None and has_rate_col:
+                    limit_rate = float(rate_limit)
+                    actual_rate = float(r["max_rate"] or 0.0)
+                    if actual_rate > limit_rate:
+                        violations.append({
+                            "table": tbl,
+                            "rule": rate_rule_name,
+                            "actual": actual_rate,
+                            "expected": f"<= {limit_rate}",
+                            "detail": f"per_error_type ({category} per-table)",
+                        })
 
         return violations, tables_seen
 
@@ -197,17 +300,17 @@ class ThresholdManager:
         schema_details_fqn: Optional[str],
         current_batch: Any,
         schema_rules: Dict[str, Any],
-    ) -> Tuple[List[Dict[str, Any]], set]:
+    ) -> Tuple[List[Dict[str, Any]], Set[str]]:
         violations: List[Dict[str, Any]] = []
-        tables_seen = set()
+        tables_seen: Set[str] = set()
 
-        if not schema_rules.get("no_duplicate_columns"):
+        if not schema_rules or not schema_rules.get("no_duplicate_columns"):
             return violations, tables_seen
 
         df_sum = cls._batch_filtered_df(
             spark, schema_summary_fqn or "", current_batch, ["batch_id", "table", "duplicate_columns_count"]
         )
-        if df_sum is not None and "duplicate_columns_count" in df_sum.columns:
+        if df_sum is not None and "table" in df_sum.columns and "duplicate_columns_count" in df_sum.columns:
             rows = (
                 df_sum.groupBy("table")
                 .agg(F.max(F.coalesce(F.col("duplicate_columns_count"), F.lit(0))).alias("dup_cols"))
@@ -228,7 +331,7 @@ class ThresholdManager:
         df_det = cls._batch_filtered_df(
             spark, schema_details_fqn or "", current_batch, ["batch_id", "table", "issue_type", "column_name"]
         )
-        if df_det is not None and "issue_type" in df_det.columns:
+        if df_det is not None and "table" in df_det.columns and "issue_type" in df_det.columns:
             rows = (
                 df_det.filter(F.col("issue_type") == F.lit("DUPLICATE_COLUMN"))
                 .groupBy("table")
@@ -259,7 +362,7 @@ class ThresholdManager:
     ) -> Union[Dict[str, Any], str]:
         """Loads thresholds.yml and pipe_project.json, evaluates thresholds for current_batch,
         and returns either a dict ('json') or rendered string ('message').
-        In 'strict' mode on violation, raises ThresholdViolationError (which carries both message and result).
+        In 'strict' mode on violation, raises ThresholdViolationError carrying both message and result.
         """
         fail_mode = (fail or "safe").lower()
         out_mode = (output_form or "json").lower()
@@ -294,7 +397,7 @@ class ThresholdManager:
         schema_rules: Dict[str, Any] = thresholds_cfg.get("schema_level") or {}
 
         all_violations: List[Dict[str, Any]] = []
-        tables_checked = set()
+        tables_checked: Set[str] = set()
 
         v_summary, t_summary = cls._evaluate_data_summary(
             spark, monitor_metrics.get("data_summary"), current_batch, table_rules
@@ -302,11 +405,11 @@ class ThresholdManager:
         all_violations.extend(v_summary)
         tables_checked.update(t_summary)
 
-        v_dup, t_dup = cls._evaluate_duplicate_per_table(
+        v_err_types, t_err_types = cls._evaluate_error_type_rules(
             spark, monitor_metrics.get("per_error_type"), current_batch, table_rules
         )
-        all_violations.extend(v_dup)
-        tables_checked.update(t_dup)
+        all_violations.extend(v_err_types)
+        tables_checked.update(t_err_types)
 
         if schema_level:
             v_schema, t_schema = cls._evaluate_schema_level(

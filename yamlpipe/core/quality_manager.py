@@ -28,8 +28,8 @@ class QualityManager:
         self._df = df
 
         raw_table_identifier = (
-            parsed_config.get("table") 
-            or parsed_config.get("table_name") 
+            parsed_config.get("table")
+            or parsed_config.get("table_name")
             or "unknown_table"
         )
         self._table_name = Helper.parse_table_name(raw_table_identifier)
@@ -56,8 +56,8 @@ class QualityManager:
 
         logger.debug(f"Check execution summary for '{self._table_name}': {self._check_summary}")
 
-        self._flags = []
-        self._final_df = None
+        self._flags: List[Dict[str, Any]] = []
+        self._final_df: Optional[DataFrame] = None
 
     # =========================================================================
     # Entry Point (Static Method)
@@ -251,8 +251,15 @@ class QualityManager:
             valid_flag_expr = when(ref_df[tgt_key].isNull(), 1).otherwise(0)
             current_df = current_df.withColumn(output_col, valid_flag_expr)
 
+            flag_type = (
+                join_chk.get("flag_type")
+                or join_chk.get("check_type")
+                or join_chk.get("type")
+            )
+
             self._flags.append({
                 "flag_name": output_col,
+                "flag_type": flag_type,
                 "on_split_keep": join_chk.get("on_split_keep", False),
                 "is_freshness": join_chk.get("is_freshness", False)
             })
@@ -341,12 +348,18 @@ class QualityManager:
 
             if matches:
                 flag_name = matches[-1]
+                flag_type = (
+                    check.get("flag_type")
+                    or check.get("check_type")
+                    or check.get("type")
+                )
                 self._flags.append({
                     "flag_name": flag_name,
+                    "flag_type": flag_type,
                     "on_split_keep": check.get("on_split_keep", False),
                     "is_freshness": check.get("is_freshness", False)
                 })
-                logger.debug(f"Registered table flag: '{flag_name}'")
+                logger.debug(f"Registered table flag: '{flag_name}' (type: '{flag_type}')")
 
     @staticmethod
     def _split_df_internal(df: DataFrame, flags: List[Dict[str, Any]], table_name: str = "") -> Tuple[DataFrame, DataFrame]:

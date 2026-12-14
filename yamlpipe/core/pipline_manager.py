@@ -120,6 +120,7 @@ class PipelineManager:
                 # Combine run configuration options with overall execution kwargs
                 qg_results = QualityManager.apply_checks(
                     parsed_config=qg_manifest,
+                    batch_id=batch_id,
                     df=target_df,
                     **qg_options,
                     **kwargs

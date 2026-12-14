@@ -6,6 +6,41 @@ from pyspark.sql import functions as F
 
 class MonitorManager:
 
+    FLAG_TYPE_TO_ERROR_TYPE: Dict[str, str] = {
+        "duplicate": "DUPLICATE",
+        "duplication": "DUPLICATE",
+        "is_duplicate": "DUPLICATE",
+        "duplicate_error": "DUPLICATE",
+        "duplication_error": "DUPLICATE",
+        "lookup": "LOOKUP",
+        "is_lookup": "LOOKUP",
+        "lookup_error": "LOOKUP",
+        "foreign_key": "FOREIGN_KEY",
+        "foriegn_key": "FOREIGN_KEY",
+        "is_foreign_key": "FOREIGN_KEY",
+        "foreign_key_error": "FOREIGN_KEY",
+        "foriegn_key_error": "FOREIGN_KEY",
+    }
+
+    @classmethod
+    def _resolve_flag_error_type(cls, flag_dict: Dict[str, Any]) -> str:
+        """Resolves error_type using explicit flag_type first, avoiding output_column collisions."""
+        explicit_type = (
+            flag_dict.get("flag_type")
+            or flag_dict.get("check_type")
+            or flag_dict.get("type")
+        )
+        if explicit_type is not None and str(explicit_type).strip():
+            norm = str(explicit_type).strip().lower()
+            return cls.FLAG_TYPE_TO_ERROR_TYPE.get(norm, str(explicit_type).strip().upper())
+
+        if flag_dict.get("error_type") is not None and str(flag_dict.get("error_type")).strip():
+            raw_err = str(flag_dict["error_type"]).strip()
+            return cls.FLAG_TYPE_TO_ERROR_TYPE.get(raw_err.lower(), raw_err.upper())
+
+        flag_name = str(flag_dict.get("flag_name") or "").strip()
+        return cls.FLAG_TYPE_TO_ERROR_TYPE.get(flag_name.lower(), flag_name.upper())
+
     @staticmethod
     def build_rules_regex_pattern(error_suffixes: Optional[Set[str]] = None) -> str:
         """
@@ -259,7 +294,7 @@ class MonitorManager:
                 F.lit(dt_val).cast("date").alias("creation_date")
             )
         )
-    
+
     @staticmethod
     def _prepare_exploded_issue_streams(df: DataFrame):
         filtered_errors = df.filter(F.coalesce(F.size(F.col("Errors")), F.lit(0)) > 0)
@@ -391,7 +426,7 @@ class MonitorManager:
                 continue
 
             flag_name = f["flag_name"]
-            flag_error_type = f.get("error_type") or f.get("check_type") or flag_name
+            flag_error_type = cls._resolve_flag_error_type(f)
 
             flag_df = df.filter(F.coalesce(F.col(flag_name), F.lit(0)) != 0).select(
                 F.lit(flag_error_type).alias("error_type"),
