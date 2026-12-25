@@ -31,6 +31,48 @@ class ThresholdManager:
         "lookup": {"lookup", "is_lookup", "lookup_error"},
     }
 
+    SCHEMA_ISSUE_SPECS: List[Dict[str, Any]] = [
+        {
+            "key": "duplicate_columns",
+            "summary_col": "duplicate_columns_count",
+            "detail_type": "DUPLICATE_COLUMN",
+            "bool_keys": ["no_duplicate_columns"],
+            "count_keys": ["duplicate_columns_count_should_be_le", "duplicate_error_count_should_be_le"],
+            "rate_keys": ["duplicate_columns_rate_should_be_le", "duplicate_error_rate_should_be_le"],
+        },
+        {
+            "key": "required_missing",
+            "summary_col": "required_missing_count",
+            "detail_type": "REQUIRED_MISSING",
+            "bool_keys": ["no_required_missing"],
+            "count_keys": ["required_missing_count_should_be_le"],
+            "rate_keys": ["required_missing_rate_should_be_le"],
+        },
+        {
+            "key": "type_mismatch",
+            "summary_col": "type_mismatch_count",
+            "detail_type": "TYPE_MISMATCH",
+            "bool_keys": ["no_type_mismatch"],
+            "count_keys": ["type_mismatch_count_should_be_le"],
+            "rate_keys": ["type_mismatch_rate_should_be_le"],
+        },
+        {
+            "key": "forbidden_exist",
+            "summary_col": "forbidden_exist_count",
+            "detail_type": "FORBIDDEN_EXIST",
+            "bool_keys": ["no_forbidden_exists", "no_forbidden_exist"],
+            "count_keys": ["forbidden_exist_count_should_be_le", "forbidden_exists_count_should_be_le"],
+            "rate_keys": ["forbidden_exist_rate_should_be_le", "forbidden_exists_rate_should_be_le"],
+        },
+    ]
+
+    @staticmethod
+    def _first_not_none(d: Dict[str, Any], keys: List[str]) -> Tuple[Optional[str], Any]:
+        for k in keys:
+            if k in d and d[k] is not None:
+                return k, d[k]
+        return None, None
+
     @staticmethod
     def _load_json(path: str) -> Dict[str, Any]:
         if not os.path.isfile(path):
@@ -304,50 +346,97 @@ class ThresholdManager:
         violations: List[Dict[str, Any]] = []
         tables_seen: Set[str] = set()
 
-        if not schema_rules or not schema_rules.get("no_duplicate_columns"):
+        if not schema_rules:
             return violations, tables_seen
 
-        df_sum = cls._batch_filtered_df(
-            spark, schema_summary_fqn or "", current_batch, ["batch_id", "table", "duplicate_columns_count"]
-        )
-        if df_sum is not None and "table" in df_sum.columns and "duplicate_columns_count" in df_sum.columns:
-            rows = (
-                df_sum.groupBy("table")
-                .agg(F.max(F.coalesce(F.col("duplicate_columns_count"), F.lit(0))).alias("dup_cols"))
-                .collect()
-            )
-            for r in rows:
-                tbl = str(r["table"])
-                tables_seen.add(tbl)
-                if int(r["dup_cols"] or 0) > 0:
-                    violations.append({
-                        "table": tbl,
-                        "rule": "schema_level.no_duplicate_columns",
-                        "actual": int(r["dup_cols"]),
-                        "expected": 0,
-                    })
+        active_specs: List[Tuple[Dict[str, Any], Optional[str], Any, Optional[str], Any, Optional[str], Any]] = []
+        for spec in cls.SCHEMA_ISSUE_SPECS:
+            b_key, b_val = cls._first_not_none(schema_rules, spec["bool_keys"])
+            c_key, c_val = cls._first_not_none(schema_rules, spec["count_keys"])
+            r_key, r_val = cls._first_not_none(schema_rules, spec["rate_keys"])
+            if bool(b_val) or c_val is not None or r_val is not None:
+                active_specs.append((spec, b_key, b_val, c_key, c_val, r_key, r_val))
+
+        if not active_specs:
             return violations, tables_seen
 
-        df_det = cls._batch_filtered_df(
-            spark, schema_details_fqn or "", current_batch, ["batch_id", "table", "issue_type", "column_name"]
-        )
-        if df_det is not None and "table" in df_det.columns and "issue_type" in df_det.columns:
-            rows = (
-                df_det.filter(F.col("issue_type") == F.lit("DUPLICATE_COLUMN"))
-                .groupBy("table")
-                .agg(F.count("*").alias("dup_cols"))
-                .collect()
+        summary_cols = ["batch_id", "table"] + [s["summary_col"] for s in cls.SCHEMA_ISSUE_SPECS]
+        df_sum = cls._batch_filtered_df(spark, schema_summary_fqn or "", current_batch, summary_cols)
+
+        counts_by_table: Dict[str, Dict[str, float]] = {}
+        totals_by_table: Dict[str, float] = {}
+
+        if df_sum is not None and "table" in df_sum.columns:
+            avail_summary_cols = [s["summary_col"] for s in cls.SCHEMA_ISSUE_SPECS if s["summary_col"] in df_sum.columns]
+            if avail_summary_cols:
+                agg_exprs = [
+                    F.max(F.coalesce(F.col(col_name), F.lit(0))).alias(col_name)
+                    for col_name in avail_summary_cols
+                ]
+                for r in df_sum.groupBy("table").agg(*agg_exprs).collect():
+                    tbl = str(r["table"])
+                    tables_seen.add(tbl)
+                    tbl_counts = {col_name: float(r[col_name] or 0) for col_name in avail_summary_cols}
+                    counts_by_table[tbl] = tbl_counts
+                    totals_by_table[tbl] = sum(tbl_counts.values())
+
+        if not counts_by_table:
+            df_det = cls._batch_filtered_df(
+                spark, schema_details_fqn or "", current_batch, ["batch_id", "table", "issue_type", "column_name"]
             )
-            for r in rows:
-                tbl = str(r["table"])
-                tables_seen.add(tbl)
-                if int(r["dup_cols"] or 0) > 0:
+            if df_det is not None and "table" in df_det.columns and "issue_type" in df_det.columns:
+                rows = (
+                    df_det.groupBy("table", "issue_type")
+                    .agg(F.count("*").alias("cnt"))
+                    .collect()
+                )
+                for r in rows:
+                    tbl = str(r["table"])
+                    tables_seen.add(tbl)
+                    issue_type = str(r["issue_type"] or "").strip().upper()
+                    spec = next((s for s in cls.SCHEMA_ISSUE_SPECS if s["detail_type"] == issue_type), None)
+                    if spec:
+                        col_name = spec["summary_col"]
+                        counts_by_table.setdefault(tbl, {})
+                        counts_by_table[tbl][col_name] = counts_by_table[tbl].get(col_name, 0.0) + float(r["cnt"] or 0)
+                        totals_by_table[tbl] = totals_by_table.get(tbl, 0.0) + float(r["cnt"] or 0)
+
+        for tbl, tbl_counts in counts_by_table.items():
+            denom = totals_by_table.get(tbl, 0.0)
+            for spec, b_key, b_val, c_key, c_val, r_key, r_val in active_specs:
+                actual_cnt = float(tbl_counts.get(spec["summary_col"], 0.0))
+                actual_rate = round((actual_cnt / denom) * 100, 2) if denom > 0 else 0.0
+
+                if bool(b_val) and actual_cnt > 0:
                     violations.append({
                         "table": tbl,
-                        "rule": "schema_level.no_duplicate_columns",
-                        "actual": int(r["dup_cols"]),
+                        "rule": f"schema_level.{b_key}",
+                        "actual": actual_cnt,
                         "expected": 0,
+                        "detail": f"schema_monitor ({spec['key']})",
                     })
+
+                if c_val is not None:
+                    limit_cnt = float(c_val)
+                    if actual_cnt > limit_cnt:
+                        violations.append({
+                            "table": tbl,
+                            "rule": f"schema_level.{c_key}",
+                            "actual": actual_cnt,
+                            "expected": f"<= {limit_cnt}",
+                            "detail": f"schema_monitor ({spec['key']})",
+                        })
+
+                if r_val is not None:
+                    limit_rate = float(r_val)
+                    if actual_rate > limit_rate:
+                        violations.append({
+                            "table": tbl,
+                            "rule": f"schema_level.{r_key}",
+                            "actual": actual_rate,
+                            "expected": f"<= {limit_rate}",
+                            "detail": f"schema_monitor ({spec['key']})",
+                        })
 
         return violations, tables_seen
 
@@ -358,10 +447,16 @@ class ThresholdManager:
         project_dir: Optional[str] = None,
         fail: str = "safe",
         output_form: str = "json",
-        schema_level: bool = False,
+        schema_level: Optional[bool] = None,
     ) -> Union[Dict[str, Any], str]:
         """Loads thresholds.yml and pipe_project.json, evaluates thresholds for current_batch,
         and returns either a dict ('json') or rendered string ('message').
+
+        `schema_level` routing:
+        - `True`  -> apply only `schema_level` thresholds
+        - `False` -> apply only `columns_and_table_level` thresholds
+        - `None`  -> apply all (`columns_and_table_level` and `schema_level`)
+
         In 'strict' mode on violation, raises ThresholdViolationError carrying both message and result.
         """
         fail_mode = (fail or "safe").lower()
@@ -396,22 +491,26 @@ class ThresholdManager:
         table_rules: Dict[str, Any] = thresholds_cfg.get("columns_and_table_level") or {}
         schema_rules: Dict[str, Any] = thresholds_cfg.get("schema_level") or {}
 
+        run_table_level = schema_level is not True      # False -> True, None -> True, True -> False
+        run_schema_level = schema_level is not False    # True -> True, None -> True, False -> False
+
         all_violations: List[Dict[str, Any]] = []
         tables_checked: Set[str] = set()
 
-        v_summary, t_summary = cls._evaluate_data_summary(
-            spark, monitor_metrics.get("data_summary"), current_batch, table_rules
-        )
-        all_violations.extend(v_summary)
-        tables_checked.update(t_summary)
+        if run_table_level:
+            v_summary, t_summary = cls._evaluate_data_summary(
+                spark, monitor_metrics.get("data_summary"), current_batch, table_rules
+            )
+            all_violations.extend(v_summary)
+            tables_checked.update(t_summary)
 
-        v_err_types, t_err_types = cls._evaluate_error_type_rules(
-            spark, monitor_metrics.get("per_error_type"), current_batch, table_rules
-        )
-        all_violations.extend(v_err_types)
-        tables_checked.update(t_err_types)
+            v_err_types, t_err_types = cls._evaluate_error_type_rules(
+                spark, monitor_metrics.get("per_error_type"), current_batch, table_rules
+            )
+            all_violations.extend(v_err_types)
+            tables_checked.update(t_err_types)
 
-        if schema_level:
+        if run_schema_level:
             v_schema, t_schema = cls._evaluate_schema_level(
                 spark,
                 monitor_metrics.get("schema_monitor_summary"),
