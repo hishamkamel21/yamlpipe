@@ -68,7 +68,7 @@ class QualityManager:
         parsed_config: Dict[str, Any],
         df: DataFrame,
         batch_id: Any = None,
-        action: str = "split",
+        action: str = "keep",
         show_monitor_metrics: bool = False,
         persist_df: bool = True,
         storage_level: StorageLevel = StorageLevel.MEMORY_AND_DISK
@@ -85,67 +85,13 @@ class QualityManager:
             storage_level=storage_level
         )
 
-    @staticmethod
-    def apply_checks_and_apply_thresholds(
-        parsed_config: Dict[str, Any],
-        df: DataFrame,
-        batch_id: Any = None,
-        action: str = "split",
-        show_monitor_metrics: bool = True,
-        persist_df: bool = True,
-        storage_level: StorageLevel = StorageLevel.MEMORY_AND_DISK,
-        project_dir: Optional[str] = None,
-        fail: str = "safe",
-        output_form: str = "json",
-        schema_level: bool = False,
-        threshold_batch_id: Any = None,
-    ) -> Tuple[DataFrame, DataFrame, List[DataFrame], Union[Dict[str, Any], str]]:
-        """
-        Applies quality checks (always returning valid_df, invalid_df, and metrics_dfs list),
-        then evaluates ThresholdManager.apply_thresholds and returns:
-            (valid_df, invalid_df, metrics_dfs, threshold_result)
-
-        If ThresholdViolationError is raised in 'strict' mode, attaches `valid_df`,
-        `invalid_df`, and `metrics_dfs` onto the exception before re-raising.
-        """
-        checks_output = QualityManager.apply_checks(
-            parsed_config=parsed_config,
-            df=df,
-            batch_id=batch_id,
-            action="split",
-            show_monitor_metrics=True,
-            persist_df=persist_df,
-            storage_level=storage_level,
-        )
-
-        valid_df, invalid_df, *metric_dfs = checks_output
-        metrics_list = list(metric_dfs)
-
-        target_batch = threshold_batch_id if threshold_batch_id is not None else batch_id
-
-        try:
-            threshold_result = ThresholdManager.apply_thresholds(
-                current_batch=target_batch,
-                project_dir=project_dir,
-                fail=fail,
-                output_form=output_form,
-                schema_level=schema_level,
-            )
-        except ThresholdViolationError as exc:
-            exc.valid_df = valid_df
-            exc.invalid_df = invalid_df
-            exc.metrics_dfs = metrics_list
-            raise
-
-        return valid_df, invalid_df, metrics_list, threshold_result
-
     # =========================================================================
     # Internal Pipeline Execution
     # =========================================================================
     def _run_checks_pipeline(
         self,
         batch_id: Any = None,
-        action: str = "split",
+        action: str = "keep",
         show_monitor_metrics: bool = False,
         persist_df: bool = True,
         storage_level: StorageLevel = StorageLevel.MEMORY_AND_DISK
