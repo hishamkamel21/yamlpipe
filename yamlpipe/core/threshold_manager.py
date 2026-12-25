@@ -555,11 +555,7 @@ class ThresholdManager:
             "violations": all_violations,
         }
 
-        formatted_message = (
-            ThresholdMessageTemplates.render(result)
-            if hasattr(ThresholdMessageTemplates, "render")
-            else cls._format_message(result)
-        )
+        formatted_message = cls._format_message(result)
 
         if not passed:
             logger.error(formatted_message)
