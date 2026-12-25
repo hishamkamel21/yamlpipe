@@ -1,6 +1,6 @@
 import json
 import os
-from typing import Any, Dict, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, List, Optional, Set, Tuple
 import yaml
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
@@ -12,7 +12,7 @@ logger = get_logger("[ ThresholdManager ]")
 
 
 class ThresholdViolationError(Exception):
-    """Raised in strict mode when threshold checks fail.
+    """Raised when threshold checks fail.
     Stops pipeline execution while exposing both `message` and `result` (payload).
     """
 
@@ -103,6 +103,42 @@ class ThresholdManager:
         if not available_cols:
             return None
         return df.select(*available_cols).filter(F.col("batch_id") == F.lit(current_batch))
+
+    @staticmethod
+    def _format_message(result: Dict[str, Any]) -> str:
+        status = result.get("status", "UNKNOWN")
+        batch_id = result.get("batch_id")
+        tables_checked = result.get("tables_checked", 0)
+        violations: List[Dict[str, Any]] = result.get("violations") or []
+
+        if status == "SKIPPED":
+            return (
+                f"⏭️ Threshold Check SKIPPED | Batch: {batch_id} | "
+                f"No monitor metric tables configured."
+            )
+
+        if not violations:
+            return (
+                f"✅ Threshold Check PASSED | Batch: {batch_id} | "
+                f"Tables Checked: {tables_checked} | Violations: 0"
+            )
+
+        lines = [
+            f"❌ Threshold Check FAILED | Batch: {batch_id} | "
+            f"Tables Checked: {tables_checked} | Violations: {len(violations)}"
+        ]
+        for v in violations:
+            tbl = v.get("table", "unknown")
+            rule = v.get("rule", "unknown_rule")
+            actual = v.get("actual")
+            expected = v.get("expected")
+            detail = v.get("detail")
+            line = f"  🚨 📦 {tbl} | ⚙️ {rule} | 📉 actual={actual} | 🎯 expected={expected}"
+            if detail:
+                line += f" | 📋 {detail}"
+            lines.append(line)
+
+        return "\n".join(lines)
 
     @classmethod
     def _evaluate_data_summary(
@@ -245,9 +281,6 @@ class ThresholdManager:
         current_batch: Any,
         rules: Dict[str, Any],
     ) -> Tuple[List[Dict[str, Any]], Set[str]]:
-        """Evaluates per-table count and rate (_le) thresholds from per_error_type
-        for duplicate, foreign_key, and lookup error types.
-        """
         violations: List[Dict[str, Any]] = []
         tables_seen: Set[str] = set()
 
@@ -445,28 +478,18 @@ class ThresholdManager:
         cls,
         current_batch,
         project_dir: Optional[str] = None,
-        fail: str = "safe",
-        output_form: str = "json",
         schema_level: Optional[bool] = None,
-    ) -> Union[Dict[str, Any], str]:
+    ) -> str:
         """Loads thresholds.yml and pipe_project.json, evaluates thresholds for current_batch,
-        and returns either a dict ('json') or rendered string ('message').
+        and returns the formatted message string.
 
         `schema_level` routing:
         - `True`  -> apply only `schema_level` thresholds
         - `False` -> apply only `columns_and_table_level` thresholds
         - `None`  -> apply all (`columns_and_table_level` and `schema_level`)
 
-        In 'strict' mode on violation, raises ThresholdViolationError carrying both message and result.
+        Raises ThresholdViolationError carrying both message and result if any threshold fails.
         """
-        fail_mode = (fail or "safe").lower()
-        out_mode = (output_form or "json").lower()
-
-        if fail_mode not in ("strict", "safe"):
-            raise ValueError(f"[ThresholdManager Error] 'fail' must be 'strict' or 'safe', got '{fail}'.")
-        if out_mode not in ("json", "message"):
-            raise ValueError(f"[ThresholdManager Error] 'output_form' must be 'json' or 'message', got '{output_form}'.")
-
         proj_root = find_project_root(project_dir)
         project_cfg = cls._load_json(os.path.join(proj_root, "pipe_project.json"))
         thresholds_cfg = cls._load_yaml(os.path.join(proj_root, "thresholds.yml"))
@@ -484,7 +507,9 @@ class ThresholdManager:
                 "tables_checked": 0,
                 "violations": [],
             }
-            return ThresholdMessageTemplates.render(result) if out_mode == "message" else result
+            msg = cls._format_message(result)
+            logger.info(msg)
+            return msg
 
         spark = SparkSession.getActiveSession() or SparkSession.builder.getOrCreate()
 
@@ -530,15 +555,15 @@ class ThresholdManager:
             "violations": all_violations,
         }
 
-        formatted_message = ThresholdMessageTemplates.render(result)
+        formatted_message = (
+            ThresholdMessageTemplates.render(result)
+            if hasattr(ThresholdMessageTemplates, "render")
+            else cls._format_message(result)
+        )
 
-        if not passed and fail_mode == "strict":
+        if not passed:
             logger.error(formatted_message)
             raise ThresholdViolationError(formatted_message, result)
 
-        if not passed:
-            logger.warning(formatted_message)
-        else:
-            logger.info(formatted_message)
-
-        return formatted_message if out_mode == "message" else result
+        logger.info(formatted_message)
+        return formatted_message

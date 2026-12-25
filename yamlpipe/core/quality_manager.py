@@ -37,7 +37,8 @@ class QualityManager:
         logger.info(f"Initialized QualityManager for table: '{self._table_name}'")
 
         self._schema_checks = parsed_config.get("schema_checks", [])
-        self._columns_checks = parsed_config.get("columns_checks", {"error_expr": [], "warn_expr": []})
+        raw_col_checks = parsed_config.get("columns_checks")
+        self._columns_checks = raw_col_checks if isinstance(raw_col_checks, dict) else {"error_expr": [], "warn_expr": []}
         self._registered_error_suffixes = parsed_config.get("registered_error_suffixes", [])
         self._table_checks = parsed_config.get("table_checks", {
             "need_join_checks": [],
@@ -75,6 +76,7 @@ class QualityManager:
     ) -> Union[Tuple[Any, ...], DataFrame]:
         """
         Static entry point to apply quality checks on a PySpark DataFrame using parsed configuration.
+        Default action is 'keep' (no split).
         """
         qm = QualityManager(parsed_config=parsed_config, df=df)
         return qm._run_checks_pipeline(
@@ -84,6 +86,57 @@ class QualityManager:
             persist_df=persist_df,
             storage_level=storage_level
         )
+
+    @staticmethod
+    def apply_checks_and_apply_thresholds(
+        parsed_config: Dict[str, Any],
+        df: DataFrame,
+        batch_id: Any = None,
+        action: str = "split",
+        show_monitor_metrics: bool = True,
+        persist_df: bool = True,
+        storage_level: StorageLevel = StorageLevel.MEMORY_AND_DISK,
+        project_dir: Optional[str] = None,
+        fail: str = "safe",
+        output_form: str = "json",
+        schema_level: Optional[bool] = None,
+        threshold_batch_id: Any = None,
+    ) -> Tuple[DataFrame, DataFrame, List[DataFrame], Union[Dict[str, Any], str]]:
+        """
+        Applies quality checks (splitting into valid_df & invalid_df plus metrics_dfs),
+        then evaluates ThresholdManager.apply_thresholds and returns:
+            (valid_df, invalid_df, metrics_dfs, threshold_result)
+        """
+        checks_output = QualityManager.apply_checks(
+            parsed_config=parsed_config,
+            df=df,
+            batch_id=batch_id,
+            action="split",
+            show_monitor_metrics=True,
+            persist_df=persist_df,
+            storage_level=storage_level,
+        )
+
+        valid_df, invalid_df, *metric_dfs = checks_output
+        metrics_list = list(metric_dfs)
+
+        target_batch = threshold_batch_id if threshold_batch_id is not None else batch_id
+
+        try:
+            threshold_result = ThresholdManager.apply_thresholds(
+                current_batch=target_batch,
+                project_dir=project_dir,
+                fail=fail,
+                output_form=output_form,
+                schema_level=schema_level,
+            )
+        except ThresholdViolationError as exc:
+            exc.valid_df = valid_df
+            exc.invalid_df = invalid_df
+            exc.metrics_dfs = metrics_list
+            raise
+
+        return valid_df, invalid_df, metrics_list, threshold_result
 
     # =========================================================================
     # Internal Pipeline Execution
@@ -136,9 +189,10 @@ class QualityManager:
         error_exprs = self._columns_checks.get("error_expr", [])
         warning_exprs = self._columns_checks.get("warn_expr", [])
 
+        # Skip creating Errors / Warnings columns when no column checks are configured
         if not error_exprs and not warning_exprs:
-            empty_array_sql = "array_except(array(cast(null as string)), array(cast(null as string)))"
-            return df.withColumn("Errors", expr(empty_array_sql)).withColumn("Warnings", expr(empty_array_sql))
+            logger.debug("No column checks configured; skipping Errors and Warnings columns.")
+            return df
 
         logger.info(
             f"Executing Column-Level Quality Checks... "
@@ -293,13 +347,18 @@ class QualityManager:
                 logger.warning(f"Failed to persist DataFrame: {str(e)}")
 
     def _route_data_outputs(self, action: str) -> Tuple[DataFrame, ...]:
-        if action.lower() == "keep":
-            logger.info("Routing data action: KEEP (Returning full DataFrame)")
+        normalized_action = (action or "keep").lower()
+        if normalized_action == "keep":
+            logger.info("Routing data action: KEEP (Returning full DataFrame without splitting)")
             return (self._final_df,)
-        else:
-            logger.info("Routing data action: SPLIT (Splitting into valid & invalid DataFrames)")
-            valid_df, invalid_df = QualityManager._split_df_internal(df=self._final_df, flags=self._flags, table_name=self._table_name)
-            return (valid_df, invalid_df)
+
+        logger.info("Routing data action: SPLIT (Splitting into valid & invalid DataFrames)")
+        valid_df, invalid_df = QualityManager._split_df_internal(
+            df=self._final_df,
+            flags=self._flags,
+            table_name=self._table_name,
+        )
+        return (valid_df, invalid_df)
 
     def _generate_and_parse_metrics(self, batch_id: Any = None) -> List[DataFrame]:
         metrics_dict = MonitorManager.generate_metrics(
@@ -365,14 +424,18 @@ class QualityManager:
     @staticmethod
     def _split_df_internal(df: DataFrame, flags: List[Dict[str, Any]], table_name: str = "") -> Tuple[DataFrame, DataFrame]:
         try:
-            valid_conditions = ["size(Errors) == 0"]
-            invalid_conditions = ["size(Errors) > 0"]
+            has_errors_col = "Errors" in df.columns
+            valid_conditions: List[str] = ["size(Errors) == 0"] if has_errors_col else []
+            invalid_conditions: List[str] = ["size(Errors) > 0"] if has_errors_col else []
 
             for flag_info in flags:
                 if not flag_info.get("on_split_keep", False):
                     flag_name = flag_info["flag_name"]
                     valid_conditions.append(f"coalesce(`{flag_name}`, 0) == 0")
                     invalid_conditions.append(f"coalesce(`{flag_name}`, 0) != 0")
+
+            if not valid_conditions:
+                return df, df.limit(0)
 
             valid_expr = " AND ".join(valid_conditions)
             invalid_expr = " OR ".join(invalid_conditions)
