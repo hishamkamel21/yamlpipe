@@ -1,4 +1,4 @@
-from typing import Dict, List, Tuple, Any
+from typing import Any, Dict, List, Optional, Set, Tuple
 from pyspark.sql import DataFrame
 from pyspark.sql.functions import expr
 
@@ -12,8 +12,77 @@ class SchemaQualityRegistry:
     evaluating metadata lazily with zero Spark driver actions.
     """
 
+    @staticmethod
+    def _collect_schema_fields(
+        schema_json: Optional[List[Dict[str, Any]]],
+        prefix: str = "",
+    ) -> Tuple[List[str], Dict[str, str], Set[str]]:
+        """Extracts required field paths, expected normalized types, and all declared paths."""
+        required_cols: List[str] = []
+        expected_types: Dict[str, str] = {}
+        all_paths: Set[str] = set()
+
+        if not schema_json:
+            return required_cols, expected_types, all_paths
+
+        for entry in schema_json:
+            name = entry.get("name")
+            if not name:
+                continue
+
+            full_name = f"{prefix}.{name}" if prefix else name
+            all_paths.add(full_name)
+
+            if entry.get("required", False):
+                required_cols.append(full_name)
+
+            raw_type = entry.get("data_type")
+            if raw_type:
+                expected_types[full_name] = DataTypeAlias.normalize(str(raw_type))
+
+            children = entry.get("contains") or []
+            if isinstance(children, list) and children:
+                child_req, child_types, child_paths = SchemaQualityRegistry._collect_schema_fields(
+                    children, prefix=full_name
+                )
+                required_cols.extend(child_req)
+                expected_types.update(child_types)
+                all_paths.update(child_paths)
+
+        return required_cols, expected_types, all_paths
+
+    @staticmethod
+    def _collect_df_paths(df: DataFrame) -> Tuple[Set[str], Dict[str, str]]:
+        """Flattens top-level and nested DataFrame columns/types for drift comparison."""
+        paths: Set[str] = set()
+        dtypes_map: Dict[str, str] = {}
+
+        def _walk(fields, prefix: str = "") -> None:
+            for field in fields:
+                if field.name == "schema_monitor":
+                    continue
+                full_name = f"{prefix}.{field.name}" if prefix else field.name
+                paths.add(full_name)
+                dtypes_map[full_name] = DataTypeAlias.normalize(field.dataType.simpleString())
+
+                dtype_name = field.dataType.typeName()
+                if dtype_name == "struct":
+                    _walk(field.dataType.fields, full_name)
+                elif dtype_name == "array":
+                    elem = field.dataType.elementType
+                    if elem.typeName() == "struct":
+                        _walk(elem.fields, full_name)
+
+        _walk(df.schema.fields)
+        return paths, dtypes_map
+
     @classmethod
-    def router(cls, df: DataFrame, check: dict) -> Tuple[str, str, str]:
+    def router(
+        cls,
+        df: DataFrame,
+        check: dict,
+        schema_json: Optional[List[Dict[str, Any]]] = None,
+    ) -> Tuple[str, str, str]:
         if not isinstance(check, dict):
             raise TypeError(f"[SchemaQualityRegistry] Check rule must be a dict, got '{type(check).__name__}'.")
 
@@ -38,20 +107,60 @@ class SchemaQualityRegistry:
         if not handler:
             raise ValueError(f"[SchemaQualityRegistry] Unsupported check_type: '{check_type}'.")
 
-        std_key = "required_missing" if check_type == "required_columns" else check_type
+        if check_type in ("required_missing", "required_columns", "req_columns"):
+            std_key = "required_missing"
+        elif check_type in ("type_mismatch", "data_types", "data_type"):
+            std_key = "type_mismatch"
+        elif check_type in ("no_duplicate_columns", "no_duplicate", "no_duplicated_columns"):
+            std_key = "no_duplicate_columns"
+        else:
+            std_key = "forbidden_exist"
 
-        return std_key, handler(df=df, check=check), severity
+        return std_key, handler(df=df, check=check, schema_json=schema_json), severity
 
     @classmethod
-    def apply_schema_checks(cls, df: DataFrame, schema_checks: List[dict]) -> DataFrame:
-        if not schema_checks:
-            return df
-
+    def apply_schema_checks(
+        cls,
+        df: DataFrame,
+        schema_checks: List[dict],
+        schema_json: Optional[List[Dict[str, Any]]] = None,
+        drift_info: Optional[Dict[str, List[str]]] = None,
+    ) -> DataFrame:
+        """
+        Applies schema checks using `schema_json` as the source of truth.
+        Always evaluates the 3 default checks:
+          - required_missing
+          - no_duplicate_columns
+          - type_mismatch
+        Only evaluates `forbidden_exist` when explicitly present in `schema_checks`.
+        """
+        checks_list = list(schema_checks or [])
         struct_fields: Dict[str, str] = {}
 
-        for check in schema_checks:
+        explicit_forbidden_checks = [
+            c for c in checks_list
+            if str(c.get("check_type", c.get("type", ""))).lower() in ("forbidden_exist", "forbidden_exists")
+        ]
+
+        # Always run the 3 mandatory checks (even if omitted from schema_checks)
+        mandatory_checks: List[Dict[str, Any]] = [
+            {"check_type": "required_missing"},
+            {"check_type": "no_duplicate_columns"},
+            {"check_type": "type_mismatch"},
+        ]
+
+        for chk in checks_list:
+            ctype = str(chk.get("check_type", chk.get("type", ""))).lower()
+            if ctype in ("required_missing", "required_columns", "req_columns"):
+                mandatory_checks[0] = chk
+            elif ctype in ("no_duplicate_columns", "no_duplicate", "no_duplicated_columns"):
+                mandatory_checks[1] = chk
+            elif ctype in ("type_mismatch", "data_types", "data_type"):
+                mandatory_checks[2] = chk
+
+        for check in mandatory_checks + explicit_forbidden_checks:
             try:
-                key, field_expr, _ = cls.router(df, check)
+                key, field_expr, _ = cls.router(df, check, schema_json=schema_json)
                 struct_fields[key] = field_expr
             except Exception as e:
                 raise RuntimeError(f"Schema compilation failed for rule: {check}") from e
@@ -64,8 +173,21 @@ class SchemaQualityRegistry:
         }
 
         for key, default_expr in default_fields.items():
-            if key not in struct_fields:
-                struct_fields[key] = default_expr
+            struct_fields.setdefault(key, default_expr)
+
+        added_cols = (drift_info or {}).get("added_columns") or []
+        removed_cols = (drift_info or {}).get("removed_columns") or []
+
+        added_expr = (
+            "ARRAY(" + ", ".join(f"'{c}'" for c in added_cols) + ")"
+            if added_cols
+            else "CAST(ARRAY() AS ARRAY<STRING>)"
+        )
+        removed_expr = (
+            "ARRAY(" + ", ".join(f"'{c}'" for c in removed_cols) + ")"
+            if removed_cols
+            else "CAST(ARRAY() AS ARRAY<STRING>)"
+        )
 
         status_expr = (
             f"CASE WHEN SIZE({struct_fields['required_missing']}) = 0 "
@@ -81,20 +203,33 @@ class SchemaQualityRegistry:
             f"'required_missing', {struct_fields['required_missing']}, "
             f"'type_mismatch', {struct_fields['type_mismatch']}, "
             f"'no_duplicate_columns', {struct_fields['no_duplicate_columns']}, "
-            f"'forbidden_exist', {struct_fields['forbidden_exist']}"
+            f"'forbidden_exist', {struct_fields['forbidden_exist']}, "
+            f"'added_columns', {added_expr}, "
+            f"'removed_columns', {removed_expr}"
             f")"
         )
 
         return df.withColumn("schema_monitor", expr(full_struct_expr))
 
     @classmethod
-    def _handle_required_missing(cls, df: DataFrame, check: dict) -> str:
-        required_cols = check.get("columns", [])
+    def _handle_required_missing(
+        cls,
+        df: DataFrame,
+        check: dict,
+        schema_json: Optional[List[Dict[str, Any]]] = None,
+    ) -> str:
+        schema_req, _, _ = cls._collect_schema_fields(schema_json)
+        explicit_cols = check.get("columns")
+        if isinstance(explicit_cols, list) and explicit_cols:
+            required_cols = explicit_cols
+        else:
+            required_cols = schema_req
+
         if not required_cols:
             return "CAST(ARRAY() AS ARRAY<STRING>)"
 
-        existing_cols = set(df.columns)
-        missing_cols = [c for c in required_cols if c not in existing_cols]
+        df_paths, _ = cls._collect_df_paths(df)
+        missing_cols = [c for c in required_cols if c not in df_paths and c not in df.columns]
 
         if not missing_cols:
             return "CAST(ARRAY() AS ARRAY<STRING>)"
@@ -103,36 +238,40 @@ class SchemaQualityRegistry:
         return f"ARRAY({','.join(formatted_cols)})"
 
     @classmethod
-    def _handle_type_mismatch(cls, df: DataFrame, check: dict) -> str:
-        expected_types: Dict[str, str] = check.get("columns", {})
+    def _handle_type_mismatch(
+        cls,
+        df: DataFrame,
+        check: dict,
+        schema_json: Optional[List[Dict[str, Any]]] = None,
+    ) -> str:
+        _, schema_types, _ = cls._collect_schema_fields(schema_json)
+        explicit_cols = check.get("columns")
+        if isinstance(explicit_cols, dict) and explicit_cols:
+            expected_types = {k: DataTypeAlias.normalize(v) for k, v in explicit_cols.items()}
+        else:
+            expected_types = schema_types
+
         if not expected_types:
             return "CAST(ARRAY() AS ARRAY<STRUCT<column:STRING, expected_type:STRING, actual_type:STRING>>)"
 
-        # Normalize existing Spark DataFrame dtypes
-        current_dtypes = {col_name: DataTypeAlias.normalize(dtype) for col_name, dtype in df.dtypes}
+        _, current_dtypes = cls._collect_df_paths(df)
         mismatch_structs = []
 
-        for col_name, expected_type in expected_types.items():
-            expected_type_norm = DataTypeAlias.normalize(expected_type)
-
+        for col_name, expected_type_norm in expected_types.items():
             if col_name in current_dtypes:
                 actual_type_norm = current_dtypes[col_name]
-
                 if actual_type_norm != expected_type_norm:
-                    struct_expr = (
+                    mismatch_structs.append(
                         f"NAMED_STRUCT('column', '{col_name}', "
                         f"'expected_type', '{expected_type_norm}', "
                         f"'actual_type', '{actual_type_norm}')"
                     )
-                    mismatch_structs.append(struct_expr)
             else:
-                # Column is missing completely
-                struct_expr = (
+                mismatch_structs.append(
                     f"NAMED_STRUCT('column', '{col_name}', "
                     f"'expected_type', '{expected_type_norm}', "
                     f"'actual_type', 'MISSING_COLUMN')"
                 )
-                mismatch_structs.append(struct_expr)
 
         if not mismatch_structs:
             return "CAST(ARRAY() AS ARRAY<STRUCT<column:STRING, expected_type:STRING, actual_type:STRING>>)"
@@ -140,8 +279,13 @@ class SchemaQualityRegistry:
         return f"ARRAY({','.join(mismatch_structs)})"
 
     @classmethod
-    def _handle_no_duplicate_columns(cls, df: DataFrame, check: dict) -> str:
-        raw_cols = df.columns
+    def _handle_no_duplicate_columns(
+        cls,
+        df: DataFrame,
+        check: dict,
+        schema_json: Optional[List[Dict[str, Any]]] = None,
+    ) -> str:
+        raw_cols = [c for c in df.columns if c != "schema_monitor"]
         seen = set()
         duplicates = set()
 
@@ -155,17 +299,22 @@ class SchemaQualityRegistry:
         if not duplicates:
             return "STRUCT(true AS condition, CAST(ARRAY() AS ARRAY<STRING>) AS columns)"
 
-        formatted_dups = [f"'{c}'" for c in duplicates]
+        formatted_dups = [f"'{c}'" for c in sorted(duplicates)]
         return f"STRUCT(false AS condition, ARRAY({','.join(formatted_dups)}) AS columns)"
 
     @classmethod
-    def _handle_forbidden_exist(cls, df: DataFrame, check: dict) -> str:
+    def _handle_forbidden_exist(
+        cls,
+        df: DataFrame,
+        check: dict,
+        schema_json: Optional[List[Dict[str, Any]]] = None,
+    ) -> str:
         forbidden_cols = check.get("columns", [])
         if not forbidden_cols:
             return "CAST(ARRAY() AS ARRAY<STRING>)"
 
-        existing_cols = set(df.columns)
-        found_forbidden = [c for c in forbidden_cols if c in existing_cols]
+        df_paths, _ = cls._collect_df_paths(df)
+        found_forbidden = [c for c in forbidden_cols if c in df_paths or c in df.columns]
 
         if not found_forbidden:
             return "CAST(ARRAY() AS ARRAY<STRING>)"

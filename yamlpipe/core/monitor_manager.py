@@ -150,18 +150,34 @@ class MonitorManager:
         ts_val = created_at_val or datetime.now()
         dt_val = creation_date_val or ts_val.date()
 
+        data_cols_count = len([c for c in df.columns if c != "schema_monitor"])
+        has_added = "added_columns" in [f.name for f in df.schema["schema_monitor"].dataType.fields]
+        has_removed = "removed_columns" in [f.name for f in df.schema["schema_monitor"].dataType.fields]
+
+        added_expr = (
+            F.size(F.col("schema_monitor.added_columns"))
+            if has_added else F.lit(0)
+        )
+        removed_expr = (
+            F.size(F.col("schema_monitor.removed_columns"))
+            if has_removed else F.lit(0)
+        )
+
         return (
             df.limit(1)
             .select(
                 F.lit(batch_id_val).alias("batch_id"),
                 F.lit(table_name).alias("table"),
+                F.lit(data_cols_count).cast("int").alias("number_of_columns"),
                 F.col("schema_monitor.status").alias("schema_status"),
                 F.size(F.col("schema_monitor.required_missing")).alias("required_missing_count"),
                 F.size(F.col("schema_monitor.type_mismatch")).alias("type_mismatch_count"),
                 F.size(F.col("schema_monitor.no_duplicate_columns.columns")).alias("duplicate_columns_count"),
                 F.size(F.col("schema_monitor.forbidden_exist")).alias("forbidden_exist_count"),
+                added_expr.alias("added_columns_count"),
+                removed_expr.alias("removed_columns_count"),
                 F.lit(ts_val).cast("timestamp").alias("created_at"),
-                F.lit(dt_val).cast("date").alias("creation_date")
+                F.lit(dt_val).cast("date").alias("creation_date"),
             )
         )
 
@@ -176,6 +192,8 @@ class MonitorManager:
         ts_val = created_at_val or datetime.now()
         dt_val = creation_date_val or ts_val.date()
 
+        monitor_fields = {f.name for f in df.schema["schema_monitor"].dataType.fields}
+
         req_missing_df = df.limit(1).select(
             F.explode_outer(F.col("schema_monitor.required_missing")).alias("col_name")
         ).select(
@@ -186,7 +204,7 @@ class MonitorManager:
             F.lit(None).cast("string").alias("expected_type"),
             F.lit(None).cast("string").alias("actual_type"),
             F.lit(ts_val).cast("timestamp").alias("created_at"),
-            F.lit(dt_val).cast("date").alias("creation_date")
+            F.lit(dt_val).cast("date").alias("creation_date"),
         ).filter(F.col("column_name").isNotNull())
 
         mismatched_df = df.limit(1).select(
@@ -199,7 +217,7 @@ class MonitorManager:
             F.col("mismatched.expected_type").alias("expected_type"),
             F.col("mismatched.actual_type").alias("actual_type"),
             F.lit(ts_val).cast("timestamp").alias("created_at"),
-            F.lit(dt_val).cast("date").alias("creation_date")
+            F.lit(dt_val).cast("date").alias("creation_date"),
         ).filter(F.col("column_name").isNotNull())
 
         duplicates_df = df.limit(1).select(
@@ -212,7 +230,7 @@ class MonitorManager:
             F.lit(None).cast("string").alias("expected_type"),
             F.lit(None).cast("string").alias("actual_type"),
             F.lit(ts_val).cast("timestamp").alias("created_at"),
-            F.lit(dt_val).cast("date").alias("creation_date")
+            F.lit(dt_val).cast("date").alias("creation_date"),
         ).filter(F.col("column_name").isNotNull())
 
         forbidden_df = df.limit(1).select(
@@ -225,11 +243,50 @@ class MonitorManager:
             F.lit(None).cast("string").alias("expected_type"),
             F.lit(None).cast("string").alias("actual_type"),
             F.lit(ts_val).cast("timestamp").alias("created_at"),
-            F.lit(dt_val).cast("date").alias("creation_date")
+            F.lit(dt_val).cast("date").alias("creation_date"),
         ).filter(F.col("column_name").isNotNull())
 
-        return req_missing_df.union(mismatched_df).union(duplicates_df).union(forbidden_df)
+        added_expr = (
+            F.explode_outer(F.col("schema_monitor.added_columns"))
+            if "added_columns" in monitor_fields
+            else F.lit(None).cast("string")
+        )
+        added_df = df.limit(1).select(added_expr.alias("col_name")).select(
+            F.lit(batch_id_val).alias("batch_id"),
+            F.lit(table_name).alias("table"),
+            F.lit("ADDED_COLUMN").alias("issue_type"),
+            F.col("col_name").alias("column_name"),
+            F.lit(None).cast("string").alias("expected_type"),
+            F.lit(None).cast("string").alias("actual_type"),
+            F.lit(ts_val).cast("timestamp").alias("created_at"),
+            F.lit(dt_val).cast("date").alias("creation_date"),
+        ).filter(F.col("column_name").isNotNull())
 
+        removed_expr = (
+            F.explode_outer(F.col("schema_monitor.removed_columns"))
+            if "removed_columns" in monitor_fields
+            else F.lit(None).cast("string")
+        )
+        removed_df = df.limit(1).select(removed_expr.alias("col_name")).select(
+            F.lit(batch_id_val).alias("batch_id"),
+            F.lit(table_name).alias("table"),
+            F.lit("REMOVED_COLUMN").alias("issue_type"),
+            F.col("col_name").alias("column_name"),
+            F.lit(None).cast("string").alias("expected_type"),
+            F.lit(None).cast("string").alias("actual_type"),
+            F.lit(ts_val).cast("timestamp").alias("created_at"),
+            F.lit(dt_val).cast("date").alias("creation_date"),
+        ).filter(F.col("column_name").isNotNull())
+
+        return (
+            req_missing_df
+            .union(mismatched_df)
+            .union(duplicates_df)
+            .union(forbidden_df)
+            .union(added_df)
+            .union(removed_df)
+        )
+    
     @classmethod
     def _build_data_monitor_summary(
         cls,

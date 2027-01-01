@@ -16,7 +16,7 @@ logger = get_logger("[ CLI Parser ]")
     "--target",
     required=True,
     type=click.Choice(
-        ["transformation_rules", "quality_gate", "pipeline", "vars"],
+        ["transformation_rules", "quality_gate", "schema_registry", "pipeline", "vars"],
         case_sensitive=False,
     ),
     help="Target YAML configuration folder to compile.",
@@ -44,6 +44,7 @@ def parse_cmd(target: str, selector: Optional[str], project_dir: Optional[str]):
         getter_methods = {
             "transformation_rules": Getter.get_transformation_rules,
             "quality_gate": Getter.get_quality_rules,
+            "schema_registry": Getter.get_schema,
             "pipeline": Getter.get_pipeline,
             "vars": Getter.get_vars,
         }

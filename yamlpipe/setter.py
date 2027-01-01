@@ -36,10 +36,12 @@ def set_project(project_dir: str = ".") -> str:
             os.path.join(target_dir, "vars"),
             os.path.join(target_dir, "yaml_configs", "transformation_rules"),
             os.path.join(target_dir, "yaml_configs", "quality_gate"),
+            os.path.join(target_dir, "yaml_configs", "schema_registry"),
             # Dynamic Compilation Cache Folders
             parsed_dir,
             os.path.join(parsed_dir, "transformation_rules"),
             os.path.join(parsed_dir, "quality_gate"),
+            os.path.join(parsed_dir, "schema_registry"),
             os.path.join(parsed_dir, "pipeline"),
             os.path.join(parsed_dir, "vars"),
         ]
@@ -49,7 +51,11 @@ def set_project(project_dir: str = ".") -> str:
             logger.info(f"Created directory: {folder}")
 
         # 1.1. Initialize empty dependency maps inside parsed/ root
-        for dep_file_name in ("quality_gate_dependencies.json", "transformation_rules_dependencies.json"):
+        for dep_file_name in (
+            "quality_gate_dependencies.json",
+            "transformation_rules_dependencies.json",
+            "schema_registry_dependencies.json",
+        ):
             dep_file_path = os.path.join(parsed_dir, dep_file_name)
             if not os.path.exists(dep_file_path):
                 with open(dep_file_path, "w", encoding="utf-8") as f:

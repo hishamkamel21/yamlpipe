@@ -89,6 +89,27 @@ class CacheManager:
         raise FileNotFoundError(err_msg)
 
     @staticmethod
+    def _resolve_yaml_target(project_root: str, subfolder: str, selector: str) -> str:
+        """Resolves a YAML file or folder path under root (pipeline/vars) or yaml_configs/."""
+        if subfolder in ("pipeline", "vars"):
+            base_dir = os.path.join(project_root, subfolder)
+        else:
+            base_dir = os.path.join(project_root, "yaml_configs", subfolder)
+
+        direct_path = os.path.join(base_dir, selector)
+        if os.path.isdir(direct_path) or os.path.isfile(direct_path):
+            return direct_path
+
+        for ext in (".yaml", ".yml"):
+            candidate = os.path.join(base_dir, f"{selector}{ext}")
+            if os.path.isfile(candidate):
+                return candidate
+
+        err_msg = f"[CacheManager Error] Target '{selector}' not found in '{base_dir}'"
+        logger.error(err_msg)
+        raise FileNotFoundError(err_msg)
+
+    @staticmethod
     def _resolve_function_path(project_root: str, func_name: str) -> str:
         func_path = os.path.join(project_root, "functions", f"{func_name}.py")
         if os.path.exists(func_path):
@@ -111,13 +132,14 @@ class CacheManager:
         default_structure = {
             "transformation_rules": {},
             "quality_gate": {},
+            "schema_registry": {},
             "pipeline": {},
             "vars": {},
             "templates": {},
             "functions": {},
             "custom_checks": {},
         }
-        
+
         if not os.path.exists(hash_file_path):
             logger.info(f"Hash index file not found at '{hash_file_path}'. Initializing empty hash structure.")
             return default_structure
@@ -160,6 +182,20 @@ class CacheManager:
             logger.error(f"Failed writing dependencies map to '{deps_file_path}': {str(e)}")
 
     @staticmethod
+    def _save_json_atomic(json_path: str, data: Dict[str, Any]) -> None:
+        unique_id = uuid.uuid4().hex
+        temp_path = f"{json_path}.tmp.{os.getpid()}_{unique_id}"
+        try:
+            with open(temp_path, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=4, ensure_ascii=False)
+            os.replace(temp_path, json_path)
+        except Exception as e:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+            logger.error(f"Failed writing compiled JSON cache to '{json_path}': {str(e)}", exc_info=True)
+            raise
+
+    @staticmethod
     def _save_hashes_atomic(hash_file_path: str, hash_data: Dict[str, Any]) -> None:
         import yaml
         unique_id = uuid.uuid4().hex
@@ -185,6 +221,7 @@ class CacheManager:
         from yamlpipe.parser.quality_checks_parser import QualityChecksParser
         from yamlpipe.parser.transformation_parser import TransformationParser
         from yamlpipe.parser.pipline_parser import PipelineParser
+        from yamlpipe.parser.schema_registry_parser import SchemaRegistryParser
 
         logger.info(f"Cache check initiated for subfolder='{subfolder}', selector='{selector}'")
 
@@ -202,12 +239,14 @@ class CacheManager:
         json_cache_path = os.path.join(parsed_dir, f"{clean_selector_name}.json")
         hash_file_path = os.path.join(project_root, "parsed", "parsed_hash.yml")
 
-        # Dependency tracking file paths for quality_gate and transformation_rules
+        # Dependency tracking file paths
         deps_file_name = None
         if subfolder == "quality_gate":
-            deps_file_name = os.path.join(os.path.join(project_root, "parsed"), "quality_gate_dependencies.json")
+            deps_file_name = os.path.join(project_root, "parsed", "quality_gate_dependencies.json")
         elif subfolder == "transformation_rules":
-            deps_file_name = os.path.join(os.path.join(project_root, "parsed"), "transformation_rules_dependencies.json")
+            deps_file_name = os.path.join(project_root, "parsed", "transformation_rules_dependencies.json")
+        elif subfolder == "schema_registry":
+            deps_file_name = os.path.join(project_root, "parsed", "schema_registry_dependencies.json")
 
         resource_lock = ReentrantFileLock(os.path.join(parsed_locks_dir, f".lock_{clean_selector_name}"), timeout=30)
         hash_lock = ReentrantFileLock(os.path.join(global_locks_dir, ".hash_registry.lock"), timeout=30)
@@ -238,8 +277,9 @@ class CacheManager:
                         template_deps = cached_data.get("ContainTemplatesFrom", [])
                         func_deps = cached_data.get("ContainFunctionsFrom", [])
                         custom_check_deps = cached_data.get("ContainCustomChecksFrom", [])
+                        schema_deps = cached_data.get("contain_schema_from", [])
 
-                        # 1. Check Var Dependencies (via registry / explicit file check)
+                        # 1. Check Var Dependencies
                         for var_sel in var_deps:
                             var_path = cls._resolve_yaml_target(project_root, "vars", var_sel)
                             curr_var_hash = cls._get_target_hashes(var_path)
@@ -282,38 +322,62 @@ class CacheManager:
                                     logger.info(recompile_reason)
                                     break
 
-                        # 5. Check via specific subfolder dependencies map if available (guards against multi-rule side effects)
+                        # 5. Check Schema Registry Dependencies
+                        if not recompile_reason:
+                            for ref_name in schema_deps:
+                                ref_path = cls._resolve_yaml_target(project_root, "schema_registry", ref_name)
+                                curr_ref_hash = cls._get_target_hashes(ref_path)
+                                prev_ref_hash = all_hashes.get("schema_registry", {}).get(ref_name)
+                                if curr_ref_hash != prev_ref_hash:
+                                    recompile_reason = f"Detected change in referenced schema: '{ref_name}'"
+                                    logger.info(recompile_reason)
+                                    break
+
+                        # 6. Check via specific subfolder dependencies map if available
                         if not recompile_reason and deps_file_name:
                             deps_map = cls._load_dependencies_map(deps_file_name)
                             selector_deps = deps_map.get(clean_selector_name, {})
-                            
-                            # Validate recorded custom check hashes or function hashes inside dependency tracking map
-                            check_or_func_key = "custom_checks_from" if subfolder == "quality_gate" else "functions_from"
-                            for cc_entry in selector_deps.get(check_or_func_key, []):
-                                for name_key, recorded_hash in cc_entry.items():
-                                    try:
-                                        if subfolder == "quality_gate":
-                                            target_path = cls._resolve_custom_check_path(project_root, name_key)
-                                        else:
-                                            target_path = cls._resolve_function_path(project_root, name_key)
-                                            
-                                        if cls._compute_md5(target_path) != recorded_hash:
-                                            recompile_reason = f"Drift detected in dependency mapping for '{name_key}'"
-                                            logger.info(recompile_reason)
-                                            break
-                                    except Exception:
-                                        pass
-                                if recompile_reason:
-                                    break
 
-                            # Validate recorded variable hashes inside dependency tracking map
-                            if not recompile_reason:
-                                for var_entry in selector_deps.get("vars_from", []):
-                                    for v_name, recorded_hash in var_entry.items():
+                            if subfolder in ("quality_gate", "transformation_rules"):
+                                check_or_func_key = "custom_checks_from" if subfolder == "quality_gate" else "functions_from"
+                                for cc_entry in selector_deps.get(check_or_func_key, []):
+                                    for name_key, recorded_hash in cc_entry.items():
                                         try:
-                                            v_path = cls._resolve_yaml_target(project_root, "vars", v_name)
-                                            if cls._get_target_hashes(v_path) != recorded_hash:
-                                                recompile_reason = f"Drift detected in dependency mapping for var: '{v_name}'"
+                                            if subfolder == "quality_gate":
+                                                target_path = cls._resolve_custom_check_path(project_root, name_key)
+                                            else:
+                                                target_path = cls._resolve_function_path(project_root, name_key)
+
+                                            if cls._compute_md5(target_path) != recorded_hash:
+                                                recompile_reason = f"Drift detected in dependency mapping for '{name_key}'"
+                                                logger.info(recompile_reason)
+                                                break
+                                        except Exception:
+                                            pass
+                                    if recompile_reason:
+                                        break
+
+                                if not recompile_reason:
+                                    for var_entry in selector_deps.get("vars_from", []):
+                                        for v_name, recorded_hash in var_entry.items():
+                                            try:
+                                                v_path = cls._resolve_yaml_target(project_root, "vars", v_name)
+                                                if cls._get_target_hashes(v_path) != recorded_hash:
+                                                    recompile_reason = f"Drift detected in dependency mapping for var: '{v_name}'"
+                                                    logger.info(recompile_reason)
+                                                    break
+                                            except Exception:
+                                                pass
+                                        if recompile_reason:
+                                            break
+
+                            elif subfolder == "schema_registry":
+                                for schema_entry in selector_deps.get("contain_schema_from", []):
+                                    for ref_name, recorded_hash in schema_entry.items():
+                                        try:
+                                            ref_path = cls._resolve_yaml_target(project_root, "schema_registry", ref_name)
+                                            if cls._get_target_hashes(ref_path) != recorded_hash:
+                                                recompile_reason = f"Drift detected in schema dependency mapping for '{ref_name}'"
                                                 logger.info(recompile_reason)
                                                 break
                                         except Exception:
@@ -332,6 +396,8 @@ class CacheManager:
                 # Cache MISS -> Parse and re-index
                 logger.info(f"[Cache MISS] Compiling '{subfolder}/{selector}' -> Reason: {recompile_reason}")
 
+                all_referenced_vars = set()
+
                 if os.path.isdir(raw_target_path):
                     logger.debug(f"Processing folder-based config at '{raw_target_path}'")
                     file_map: Dict[str, Dict[str, Any]] = {}
@@ -344,7 +410,6 @@ class CacheManager:
 
                     if subfolder in ("transformation_rules", "quality_gate", "pipeline"):
                         logger.debug("Extracting variables from folder configs...")
-                        all_referenced_vars = set()
                         for k, single_cfg in file_map.items():
                             parsed_cfg, ref_vars = VariablesManager.extract_vars_and_parse(single_cfg, project_root)
                             file_map[k] = parsed_cfg
@@ -370,151 +435,71 @@ class CacheManager:
                     elif subfolder == "pipeline":
                         logger.info("Executing PipelineParser for folder configuration...")
                         compiled_result = PipelineParser.parse(entry_config)
+                    elif subfolder == "schema_registry":
+                        logger.info("Executing SchemaRegistryParser for folder configuration...")
+                        compiled_result = SchemaRegistryParser.parse(
+                            entry_config,
+                            project_root=project_root,
+                            current_selector=clean_selector_name,
+                        )
                     else:
-                        raise ValueError(f"Folder resolution not supported for subfolder '{subfolder}'")
-
-                    if subfolder in ("transformation_rules", "quality_gate", "pipeline"):
-                        compiled_result["ContainVarsFrom"] = sorted(list(all_referenced_vars))
-
+                        compiled_result = entry_config
                 else:
-                    # Single-file mode
-                    logger.debug(f"Processing single YAML config file at '{raw_target_path}'")
+                    logger.debug(f"Processing single-file config at '{raw_target_path}'")
                     with open(raw_target_path, "r", encoding="utf-8") as f:
-                        raw_config = yaml.safe_load(f) or {}
+                        raw_cfg = yaml.safe_load(f) or {}
 
                     if subfolder in ("transformation_rules", "quality_gate", "pipeline"):
-                        logger.debug(f"Resolving variables for single file '{selector}'...")
-                        raw_config, referenced_vars_set = VariablesManager.extract_vars_and_parse(raw_config, project_root)
-                        raw_config["ContainVarsFrom"] = sorted(list(referenced_vars_set))
+                        raw_cfg, ref_vars = VariablesManager.extract_vars_and_parse(raw_cfg, project_root)
+                        all_referenced_vars.update(ref_vars)
 
-                    if subfolder in ("vars", "templates"):
-                        compiled_result = raw_config
-                    elif subfolder == "transformation_rules":
-                        logger.info("Executing TransformationParser for single file...")
-                        compiled_result = TransformationParser.parse(raw_config)
+                    if subfolder == "transformation_rules":
+                        compiled_result = TransformationParser.parse(raw_cfg)
                     elif subfolder == "quality_gate":
-                        logger.info("Executing QualityChecksParser for single file...")
-                        compiled_result = QualityChecksParser.parse_quality_checks(raw_config)
+                        compiled_result = QualityChecksParser.parse_quality_checks(raw_cfg)
                     elif subfolder == "pipeline":
-                        logger.info("Executing PipelineParser for single file...")
-                        compiled_result = PipelineParser.parse(raw_config)
+                        compiled_result = PipelineParser.parse(raw_cfg)
+                    elif subfolder == "schema_registry":
+                        compiled_result = SchemaRegistryParser.parse(
+                            raw_cfg,
+                            project_root=project_root,
+                            current_selector=clean_selector_name,
+                        )
                     else:
-                        raise ValueError(f"Unsupported subfolder: '{subfolder}'")
+                        compiled_result = raw_cfg
 
-                # Atomic cache file write
-                unique_id = uuid.uuid4().hex
-                temp_json_path = f"{json_cache_path}.tmp.{os.getpid()}_{unique_id}"
-                logger.debug(f"Writing compiled output atomically to '{json_cache_path}'...")
-                with open(temp_json_path, "w", encoding="utf-8") as f:
-                    json.dump(compiled_result, f, indent=4, ensure_ascii=False)
-                os.replace(temp_json_path, json_cache_path)
-                logger.info(f"Successfully cached compiled JSON to '{json_cache_path}'")
+                if isinstance(compiled_result, dict) and all_referenced_vars:
+                    existing_vars = set(compiled_result.get("ContainVarsFrom", []))
+                    compiled_result["ContainVarsFrom"] = sorted(existing_vars.union(all_referenced_vars))
 
-                # Update global hashes registry and dependency snapshot files
+                # Persist compiled JSON atomically
+                cls._save_json_atomic(json_cache_path, compiled_result)
+
+                # Update dependency tracking JSON and hash registry
                 with hash_lock:
-                    logger.debug("Updating global hash registry with latest dependency states...")
-                    latest_hashes = cls._load_hashes(hash_file_path)
-                    latest_hashes.setdefault(subfolder, {})[selector] = current_raw_hash
+                    all_hashes = cls._load_hashes(hash_file_path)
+                    all_hashes.setdefault(subfolder, {})[selector] = current_raw_hash
 
-                    # Build dependency list mapping snapshots for specific dependencies files
-                    vars_list = compiled_result.get("ContainVarsFrom", [])
-                    vars_snapshots = []
-                    if vars_list:
-                        logger.debug(f"Tracking {len(vars_list)} variable dependency file(s): {vars_list}")
-                    for var_sel in vars_list:
-                        var_path = cls._resolve_yaml_target(project_root, "vars", var_sel)
-                        v_hash = cls._get_target_hashes(var_path)
-                        latest_hashes["vars"][var_sel] = v_hash
-                        vars_snapshots.append({var_sel: v_hash})
+                    if subfolder == "schema_registry":
+                        schema_refs = compiled_result.get("contain_schema_from", [])
+                        dep_entries = []
+                        for ref_name in schema_refs:
+                            ref_path = cls._resolve_yaml_target(project_root, "schema_registry", ref_name)
+                            ref_hash = cls._get_target_hashes(ref_path)
+                            all_hashes.setdefault("schema_registry", {})[ref_name] = ref_hash
+                            dep_entries.append({ref_name: ref_hash})
 
-                    tpls_list = compiled_result.get("ContainTemplatesFrom", [])
-                    if tpls_list:
-                        logger.debug(f"Tracking {len(tpls_list)} template dependency file(s): {tpls_list}")
-                    for tpl_sel in tpls_list:
-                        tpl_path = cls._resolve_yaml_target(project_root, "templates", tpl_sel)
-                        latest_hashes["templates"][tpl_sel] = cls._get_target_hashes(tpl_path)
+                        if deps_file_name:
+                            deps_map = cls._load_dependencies_map(deps_file_name)
+                            deps_map[clean_selector_name] = {"contain_schema_from": dep_entries}
+                            cls._save_dependencies_map_atomic(deps_file_name, deps_map)
 
-                    funcs_list = compiled_result.get("ContainFunctionsFrom", [])
-                    funcs_snapshots = []
-                    if funcs_list:
-                        logger.debug(f"Tracking {len(funcs_list)} function dependency file(s): {funcs_list}")
-                    for func_name in funcs_list:
-                        func_path = cls._resolve_function_path(project_root, func_name)
-                        f_hash = cls._compute_md5(func_path)
-                        latest_hashes["functions"][func_name] = f_hash
-                        funcs_snapshots.append({func_name: f_hash})
+                    cls._save_hashes_atomic(hash_file_path, all_hashes)
 
-                    checks_list = compiled_result.get("ContainCustomChecksFrom", [])
-                    checks_snapshots = []
-                    if checks_list:
-                        logger.debug(f"Tracking {len(checks_list)} custom quality check dependency file(s): {checks_list}")
-                    for check_name in checks_list:
-                        check_path = cls._resolve_custom_check_path(project_root, check_name)
-                        c_hash = cls._compute_md5(check_path)
-                        latest_hashes["custom_checks"][check_name] = c_hash
-                        checks_snapshots.append({check_name: c_hash})
-
-                    cls._save_hashes_atomic(hash_file_path, latest_hashes)
-
-                    # Update and persist dependency snapshot file (e.g. quality_gate_dependencies.json or transformation_rules_dependencies.json)
-                    if deps_file_name:
-                        deps_map = cls._load_dependencies_map(deps_file_name)
-                        if subfolder == "quality_gate":
-                            deps_map[clean_selector_name] = {
-                                "vars_from": vars_snapshots,
-                                "custom_checks_from": checks_snapshots
-                            }
-                        else:  # transformation_rules
-                            deps_map[clean_selector_name] = {
-                                "vars_from": vars_snapshots,
-                                "functions_from": funcs_snapshots
-                            }
-                        cls._save_dependencies_map_atomic(deps_file_name, deps_map)
-
+                logger.info(f"Successfully compiled and cached '{subfolder}/{selector}' -> '{json_cache_path}'")
                 return compiled_result
 
         except Timeout:
-            err_msg = f"[CacheManager Error] Lock timeout acquiring file locks for '{subfolder}/{selector}'."
+            err_msg = f"[CacheManager Error] Timed out acquiring lock for '{subfolder}/{selector}'"
             logger.error(err_msg)
             raise TimeoutError(err_msg)
-
-    @staticmethod
-    def _resolve_yaml_target(project_root: str, subfolder: str, selector: str) -> str:
-        clean_selector = selector.rsplit(".", 1)[0] if selector.endswith((".yaml", ".yml")) else selector
-
-        if subfolder in ("vars", "templates", "pipeline"):
-            target_base = os.path.join(project_root, subfolder)  # Root-level targets
-        else:
-            target_base = os.path.join(project_root, "yaml_configs", subfolder)
-
-        if not os.path.exists(target_base):
-            err_msg = f"[CacheManager Error] Directory does not exist: '{target_base}'"
-            logger.error(err_msg)
-            raise FileNotFoundError(err_msg)
-
-        folder_path = os.path.join(target_base, clean_selector)
-        if os.path.isdir(folder_path):
-            logger.debug(f"Resolved selector '{selector}' to folder path: '{folder_path}'")
-            return folder_path
-
-        for ext in (".yaml", ".yml"):
-            file_path = os.path.join(target_base, f"{clean_selector}{ext}")
-            if os.path.isfile(file_path):
-                logger.debug(f"Resolved selector '{selector}' to direct file path: '{file_path}'")
-                return file_path
-
-        target_filenames = {f"{clean_selector}.yaml", f"{clean_selector}.yml"}
-        for root, dirs, files in os.walk(target_base):
-            if clean_selector in dirs:
-                resolved = os.path.join(root, clean_selector)
-                logger.debug(f"Resolved selector '{selector}' via recursive search to folder: '{resolved}'")
-                return resolved
-            for file in files:
-                if file in target_filenames:
-                    resolved = os.path.join(root, file)
-                    logger.debug(f"Resolved selector '{selector}' via recursive search to file: '{resolved}'")
-                    return resolved
-
-        err_msg = f"[CacheManager Error] Source file or directory not found for '{clean_selector}' inside '{target_base}'."
-        logger.error(err_msg)
-        raise FileNotFoundError(err_msg)
