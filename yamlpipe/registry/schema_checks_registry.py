@@ -32,7 +32,6 @@ class SchemaQualityRegistry:
         schema_json: Optional[List[Dict[str, Any]]],
         prefix: str = "",
     ) -> Tuple[List[str], Dict[str, str], Set[str]]:
-        """Extracts required field paths, expected normalized base types, and all declared paths."""
         required_cols: List[str] = []
         expected_types: Dict[str, str] = {}
         all_paths: Set[str] = set()
@@ -57,16 +56,28 @@ class SchemaQualityRegistry:
                 expected_types[full_name] = base_type
 
             children = entry.get("contains") or []
-            if isinstance(children, list) and children:
-                # للـ array نتحقق من عناصرها كـ contains دون اعتبارها عموداً مفقوداً باسم فرعي
-                child_prefix = full_name if base_type == "struct" else ""
-                if base_type == "struct":
-                    child_req, child_types, child_paths = cls._collect_schema_fields(
-                        children, prefix=child_prefix
+            if not isinstance(children, list) or not children:
+                continue
+
+            if base_type == "struct":
+                child_req, child_types, child_paths = cls._collect_schema_fields(
+                    children, prefix=full_name
+                )
+                required_cols.extend(child_req)
+                expected_types.update(child_types)
+                all_paths.update(child_paths)
+            elif base_type == "array":
+                # Array element type check (do not add to required_cols / drift missing)
+                elem_cfg = children[0] if isinstance(children[0], dict) else {}
+                elem_raw_type = elem_cfg.get("data_type")
+                if elem_raw_type:
+                    expected_types[f"{full_name}[]"] = cls._normalize_base_type(elem_raw_type)
+                if cls._normalize_base_type(elem_raw_type or "") == "struct":
+                    elem_children = elem_cfg.get("contains") or []
+                    _, child_types, _ = cls._collect_schema_fields(
+                        elem_children, prefix=f"{full_name}[]"
                     )
-                    required_cols.extend(child_req)
                     expected_types.update(child_types)
-                    all_paths.update(child_paths)
 
         return required_cols, expected_types, all_paths
 
@@ -90,8 +101,10 @@ class SchemaQualityRegistry:
                     _walk(field.dataType.fields, full_name)
                 elif dtype_name == "array":
                     elem = field.dataType.elementType
-                    if elem.typeName().lower() == "struct":
-                        _walk(elem.fields, full_name)
+                    elem_type_name = elem.typeName().lower()
+                    dtypes_map[f"{full_name}[]"] = cls._normalize_base_type(elem_type_name)
+                    if elem_type_name == "struct":
+                        _walk(elem.fields, f"{full_name}[]")
 
         _walk(df.schema.fields)
         return paths, dtypes_map
