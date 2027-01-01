@@ -12,12 +12,27 @@ class SchemaQualityRegistry:
     evaluating metadata lazily with zero Spark driver actions.
     """
 
+    COMPLEX_BASE_TYPES = {"struct", "array", "map"}
+
     @staticmethod
+    def _normalize_base_type(raw_type: str) -> str:
+        normalized = DataTypeAlias.normalize(str(raw_type)).strip().lower()
+        base = normalized.split("<", 1)[0].strip()
+        if base in ("array", "list"):
+            return "array"
+        if base in ("struct", "row"):
+            return "struct"
+        if base in ("map", "dict"):
+            return "map"
+        return base
+
+    @classmethod
     def _collect_schema_fields(
+        cls,
         schema_json: Optional[List[Dict[str, Any]]],
         prefix: str = "",
     ) -> Tuple[List[str], Dict[str, str], Set[str]]:
-        """Extracts required field paths, expected normalized types, and all declared paths."""
+        """Extracts required field paths, expected normalized base types, and all declared paths."""
         required_cols: List[str] = []
         expected_types: Dict[str, str] = {}
         all_paths: Set[str] = set()
@@ -37,23 +52,27 @@ class SchemaQualityRegistry:
                 required_cols.append(full_name)
 
             raw_type = entry.get("data_type")
-            if raw_type:
-                expected_types[full_name] = DataTypeAlias.normalize(str(raw_type))
+            base_type = cls._normalize_base_type(raw_type) if raw_type else ""
+            if base_type:
+                expected_types[full_name] = base_type
 
             children = entry.get("contains") or []
             if isinstance(children, list) and children:
-                child_req, child_types, child_paths = SchemaQualityRegistry._collect_schema_fields(
-                    children, prefix=full_name
-                )
-                required_cols.extend(child_req)
-                expected_types.update(child_types)
-                all_paths.update(child_paths)
+                # للـ array نتحقق من عناصرها كـ contains دون اعتبارها عموداً مفقوداً باسم فرعي
+                child_prefix = full_name if base_type == "struct" else ""
+                if base_type == "struct":
+                    child_req, child_types, child_paths = cls._collect_schema_fields(
+                        children, prefix=child_prefix
+                    )
+                    required_cols.extend(child_req)
+                    expected_types.update(child_types)
+                    all_paths.update(child_paths)
 
         return required_cols, expected_types, all_paths
 
-    @staticmethod
-    def _collect_df_paths(df: DataFrame) -> Tuple[Set[str], Dict[str, str]]:
-        """Flattens top-level and nested DataFrame columns/types for drift comparison."""
+    @classmethod
+    def _collect_df_paths(cls, df: DataFrame) -> Tuple[Set[str], Dict[str, str]]:
+        """Extracts DataFrame paths and normalized base types (struct/array/map/scalar)."""
         paths: Set[str] = set()
         dtypes_map: Dict[str, str] = {}
 
@@ -63,14 +82,15 @@ class SchemaQualityRegistry:
                     continue
                 full_name = f"{prefix}.{field.name}" if prefix else field.name
                 paths.add(full_name)
-                dtypes_map[full_name] = DataTypeAlias.normalize(field.dataType.simpleString())
 
-                dtype_name = field.dataType.typeName()
+                dtype_name = field.dataType.typeName().lower()
+                dtypes_map[full_name] = cls._normalize_base_type(dtype_name)
+
                 if dtype_name == "struct":
                     _walk(field.dataType.fields, full_name)
                 elif dtype_name == "array":
                     elem = field.dataType.elementType
-                    if elem.typeName() == "struct":
+                    if elem.typeName().lower() == "struct":
                         _walk(elem.fields, full_name)
 
         _walk(df.schema.fields)
@@ -126,14 +146,6 @@ class SchemaQualityRegistry:
         schema_json: Optional[List[Dict[str, Any]]] = None,
         drift_info: Optional[Dict[str, List[str]]] = None,
     ) -> DataFrame:
-        """
-        Applies schema checks using `schema_json` as the source of truth.
-        Always evaluates the 3 default checks:
-          - required_missing
-          - no_duplicate_columns
-          - type_mismatch
-        Only evaluates `forbidden_exist` when explicitly present in `schema_checks`.
-        """
         checks_list = list(schema_checks or [])
         struct_fields: Dict[str, str] = {}
 
@@ -142,7 +154,6 @@ class SchemaQualityRegistry:
             if str(c.get("check_type", c.get("type", ""))).lower() in ("forbidden_exist", "forbidden_exists")
         ]
 
-        # Always run the 3 mandatory checks (even if omitted from schema_checks)
         mandatory_checks: List[Dict[str, Any]] = [
             {"check_type": "required_missing"},
             {"check_type": "no_duplicate_columns"},
@@ -220,10 +231,7 @@ class SchemaQualityRegistry:
     ) -> str:
         schema_req, _, _ = cls._collect_schema_fields(schema_json)
         explicit_cols = check.get("columns")
-        if isinstance(explicit_cols, list) and explicit_cols:
-            required_cols = explicit_cols
-        else:
-            required_cols = schema_req
+        required_cols = explicit_cols if (isinstance(explicit_cols, list) and explicit_cols) else schema_req
 
         if not required_cols:
             return "CAST(ARRAY() AS ARRAY<STRING>)"
@@ -247,7 +255,7 @@ class SchemaQualityRegistry:
         _, schema_types, _ = cls._collect_schema_fields(schema_json)
         explicit_cols = check.get("columns")
         if isinstance(explicit_cols, dict) and explicit_cols:
-            expected_types = {k: DataTypeAlias.normalize(v) for k, v in explicit_cols.items()}
+            expected_types = {k: cls._normalize_base_type(v) for k, v in explicit_cols.items()}
         else:
             expected_types = schema_types
 
@@ -258,19 +266,16 @@ class SchemaQualityRegistry:
         mismatch_structs = []
 
         for col_name, expected_type_norm in expected_types.items():
-            if col_name in current_dtypes:
-                actual_type_norm = current_dtypes[col_name]
-                if actual_type_norm != expected_type_norm:
-                    mismatch_structs.append(
-                        f"NAMED_STRUCT('column', '{col_name}', "
-                        f"'expected_type', '{expected_type_norm}', "
-                        f"'actual_type', '{actual_type_norm}')"
-                    )
-            else:
+            # العمود المفقود لا يُسجّل كـ TYPE_MISMATCH
+            if col_name not in current_dtypes:
+                continue
+
+            actual_type_norm = current_dtypes[col_name]
+            if actual_type_norm != expected_type_norm:
                 mismatch_structs.append(
                     f"NAMED_STRUCT('column', '{col_name}', "
                     f"'expected_type', '{expected_type_norm}', "
-                    f"'actual_type', 'MISSING_COLUMN')"
+                    f"'actual_type', '{actual_type_norm}')"
                 )
 
         if not mismatch_structs:
